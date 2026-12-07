@@ -107,6 +107,13 @@ void init_sched_energy_costs(void)
 				      GFP_NOWAIT);
 
 			nstates = (prop->length / sizeof(u32)) / 2;
+			if (!freq_energy_model && nstates > 0 &&
+			    be32_to_cpup((const __be32 *)prop->value +
+					 (nstates - 1) * 2) >
+			    SCHED_CAPACITY_SCALE) {
+				freq_energy_model = true;
+				pr_info("Auto-detected frequency-based sched-energy-costs table\n");
+			}
 			cap_states = kcalloc(nstates,
 					     sizeof(struct capacity_state),
 					     GFP_NOWAIT);
@@ -114,9 +121,8 @@ void init_sched_energy_costs(void)
 			for (i = 0, val = prop->value; i < nstates; i++) {
 				if (freq_energy_model) {
 					/*
-					 * Capacity values will be calculated later using
-					 * frequency reported by OPP driver and cpu_uarch_scale
-					 * values.
+					 * Capacity values are initialized from table max frequency
+					 * below and refined once OPP reports exact speed-bin limits.
 					 */
 					cap_states[i].frequency = be32_to_cpup(val++);
 					cap_states[i].cap = 0;
@@ -125,6 +131,21 @@ void init_sched_energy_costs(void)
 					cap_states[i].cap = be32_to_cpup(val++);
 				}
 				cap_states[i].power = be32_to_cpup(val++);
+			}
+
+			if (freq_energy_model && nstates > 0) {
+				unsigned long cpu_max_cap =
+					topology_get_cpu_scale(NULL, cpu);
+				unsigned long tbl_max_freq =
+					cap_states[nstates - 1].frequency;
+
+				if (tbl_max_freq > 0 && cpu_max_cap > 0) {
+					for (i = 0; i < nstates; i++)
+						cap_states[i].cap =
+							DIV_ROUND_UP(cpu_max_cap *
+								     cap_states[i].frequency,
+								     tbl_max_freq);
+				}
 			}
 
 			sge->nr_cap_states = nstates;
@@ -207,6 +228,7 @@ static int sched_energy_probe(struct platform_device *pdev)
 				ret = PTR_ERR(opp);
 			goto exit;
 		}
+		dev_pm_opp_put(opp);
 
 		/* Convert HZ to KHZ */
 		max_frequencies[cpu] /= 1000;

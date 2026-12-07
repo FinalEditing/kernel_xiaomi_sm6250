@@ -274,15 +274,15 @@ unsigned int sysctl_sched_cfs_bandwidth_slice		= 5000UL;
  */
 unsigned int capacity_margin				= 1280;
 
-/* Migration margins */
+/* Migration margins (~70% upmigrate, ~58.5% downmigrate for smooth SM6250 EAS) */
 unsigned int sysctl_sched_capacity_margin_up[MAX_MARGIN_LEVELS] = {
-			[0 ... MAX_MARGIN_LEVELS-1] = 1735}; /* ~41% margin */
+			[0 ... MAX_MARGIN_LEVELS-1] = 1463}; /* ~70% threshold */
 unsigned int sysctl_sched_capacity_margin_down[MAX_MARGIN_LEVELS] = {
-			[0 ... MAX_MARGIN_LEVELS-1] = 2844}; /* ~64% margin */
+			[0 ... MAX_MARGIN_LEVELS-1] = 1750}; /* ~58.5% threshold */
 unsigned int sched_capacity_margin_up[NR_CPUS] = {
-			[0 ... NR_CPUS-1] = 1735}; /* ~41% margin */
+			[0 ... NR_CPUS-1] = 1463}; /* ~70% threshold */
 unsigned int sched_capacity_margin_down[NR_CPUS] = {
-			[0 ... NR_CPUS-1] = 2844}; /* ~64% margin */
+			[0 ... NR_CPUS-1] = 1750}; /* ~58.5% threshold */
 
 #ifdef CONFIG_SCHED_WALT
 /* 1ms default for 20ms window size scaled to 1024 */
