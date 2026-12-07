@@ -167,7 +167,7 @@ ifneq ($(CONFIG_MOBILE_ROUTER), y)
 CONFIG_QCOM_TDLS := y
 
 CONFIG_WLAN_SYSFS := y
-CONFIG_WLAN_POWER_DEBUG := y
+CONFIG_WLAN_POWER_DEBUG := n
 
 #Disable Beacon Reception Stats
 CONFIG_FEATURE_BECN_STATS := n
@@ -480,7 +480,7 @@ ifneq ($(TARGET_BUILD_VARIANT),user)
 	else
 		CONFIG_FEATURE_PKTLOG := y
 	endif
-	CONFIG_WLAN_DEBUG_CRASH_INJECT := y
+	CONFIG_WLAN_DEBUG_CRASH_INJECT := n
 endif
 
 #Enable WLAN/Power debugfs feature only if debug_fs is enabled
@@ -527,7 +527,7 @@ endif
 CONFIG_WLAN_LOG_FATAL := y
 CONFIG_WLAN_LOG_ERROR := y
 CONFIG_WLAN_LOG_WARN := y
-CONFIG_WLAN_LOG_INFO := y
+CONFIG_WLAN_LOG_INFO := n
 
 #Enable OL debug and wmi unified functions
 CONFIG_ATH_PERF_PWR_OFFLOAD := y
