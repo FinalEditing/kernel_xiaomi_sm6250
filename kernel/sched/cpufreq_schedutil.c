@@ -18,6 +18,9 @@
 #include <trace/events/power.h>
 #include <linux/sched/sysctl.h>
 #include <linux/binfmts.h>
+#ifdef CONFIG_DRM_MSM
+#include <linux/msm_drm_notify.h>
+#endif
 #include "sched.h"
 
 #define SUGOV_KTHREAD_PRIORITY	50
@@ -82,6 +85,7 @@ struct sugov_cpu {
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
 static unsigned int stale_ns;
 static DEFINE_PER_CPU(struct sugov_tunables *, cached_tunables);
+static atomic_t sugov_screen_on = ATOMIC_INIT(1);
 
 /************************ Governor internals ***********************/
 
@@ -223,7 +227,16 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 				policy->cpuinfo.max_freq : policy->cur;
 	unsigned int idx, l_freq, h_freq;
 
-	freq = (freq + (freq >> 2)) * util / max;
+	if (unlikely(!atomic_read(&sugov_screen_on))) {
+		/* Screen off: +12.5% headroom saves voltage on background work */
+		freq = (freq + (freq >> 3)) * util / max;
+	} else if (policy->cpu >= 6) {
+		/* BIG Cortex-A76: +18.75% avoids steep turbo voltage cliff on medium load */
+		freq = (freq + (freq >> 3) + (freq >> 4)) * util / max;
+	} else {
+		/* LITTLE Cortex-A55: full +25% for instant UI responsiveness */
+		freq = (freq + (freq >> 2)) * util / max;
+	}
 
 	if (freq == sg_policy->cached_raw_freq && sg_policy->next_freq != UINT_MAX)
 		return sg_policy->next_freq;
@@ -555,6 +568,9 @@ static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
+	if (!rate_limit_us)
+		rate_limit_us = 500;
+
 	tunables->up_rate_limit_us = rate_limit_us;
 
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
@@ -577,6 +593,9 @@ static ssize_t down_rate_limit_us_store(struct gov_attr_set *attr_set,
 
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
+
+	if (!rate_limit_us)
+		rate_limit_us = 2000;
 
 	tunables->down_rate_limit_us = rate_limit_us;
 
@@ -811,8 +830,13 @@ static int sugov_init(struct cpufreq_policy *policy)
 		goto stop_kthread;
 	}
 
-	tunables->up_rate_limit_us = 1000;
-	tunables->down_rate_limit_us = 10000;
+	if (policy->cpu < 6) {
+		tunables->up_rate_limit_us = 500;
+		tunables->down_rate_limit_us = 4000;
+	} else {
+		tunables->up_rate_limit_us = 1000;
+		tunables->down_rate_limit_us = 2000;
+	}
 	tunables->iowait_boost_enable = false;
 
 	policy->governor_data = sg_policy;
@@ -983,3 +1007,34 @@ static int __init sugov_register(void)
 	return cpufreq_register_governor(&schedutil_gov);
 }
 core_initcall(sugov_register);
+
+#ifdef CONFIG_DRM_MSM
+static int sugov_drm_notifier_cb(struct notifier_block *nb,
+				 unsigned long event, void *data)
+{
+	struct msm_drm_notifier *evdata = data;
+	int blank;
+
+	if (!evdata || !evdata->data || event != MSM_DRM_EVENT_BLANK)
+		return 0;
+
+	blank = *(int *)evdata->data;
+	if (blank == MSM_DRM_BLANK_POWERDOWN)
+		atomic_set(&sugov_screen_on, 0);
+	else if (blank == MSM_DRM_BLANK_UNBLANK)
+		atomic_set(&sugov_screen_on, 1);
+
+	return 0;
+}
+
+static struct notifier_block sugov_drm_nb = {
+	.notifier_call = sugov_drm_notifier_cb,
+};
+
+static int __init sugov_drm_init(void)
+{
+	msm_drm_register_client(&sugov_drm_nb);
+	return 0;
+}
+late_initcall(sugov_drm_init);
+#endif
