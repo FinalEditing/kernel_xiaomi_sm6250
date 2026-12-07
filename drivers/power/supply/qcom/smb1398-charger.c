@@ -13,6 +13,7 @@
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/pmic-voter.h>
+#include <linux/obsidian_chg.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/iio/consumer.h>
@@ -1148,7 +1149,7 @@ static bool is_cutoff_soc_reached(struct smb1398_chip *chip)
 		goto err;
 	}
 
-	if (pval.intval >= chip->max_cutoff_soc)
+	if (pval.intval >= obsidian_chg_get_cp_cutoff_soc(chip->max_cutoff_soc))
 		return true;
 err:
 	return false;

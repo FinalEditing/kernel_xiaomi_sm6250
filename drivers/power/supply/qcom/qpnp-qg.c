@@ -35,6 +35,7 @@
 #include <uapi/linux/qg.h>
 #include <uapi/linux/qg-profile.h>
 #include <linux/board_id.h>
+#include <linux/obsidian_chg.h>
 #include "fg-alg.h"
 #include "qg-sdam.h"
 #include "qg-core.h"
@@ -2099,6 +2100,12 @@ static int qg_get_ffc_iterm_for_qg(struct qpnp_qg *chip)
 {
 	int ffc_qg_iterm = 0;
 
+	if (obsidian_chg_is_true_charge_enabled()) {
+		ffc_qg_iterm = obsidian_chg_get_true_qg_iterm_ua();
+		pr_debug("obsidian true_charge ffc_batt_full_current=%d\n", ffc_qg_iterm);
+		return ffc_qg_iterm;
+	}
+
 	ffc_qg_iterm = FFC_BATT_FULL_CURRENT;
 	pr_info("ffc_batt_full_current=%d\n", ffc_qg_iterm);
 
@@ -2108,6 +2115,9 @@ static int qg_get_ffc_iterm_for_qg(struct qpnp_qg *chip)
 static int qg_get_ffc_iterm_for_chg(struct qpnp_qg *chip)
 {
 	int ffc_chg_iterm = 0;
+
+	if (obsidian_chg_is_true_charge_enabled())
+		return obsidian_chg_get_true_iterm_ma();
 
 	ffc_chg_iterm = FFC_CHG_TERM_CURRENT;
 	if(chip->bp.ffc_chg_term_current != (-EINVAL) )
@@ -2534,7 +2544,9 @@ static int qg_charge_full_update(struct qpnp_qg *chip)
 						prop.intval);
 
 			}
-			if (chip->msoc >= 99) {
+			if (obsidian_chg_is_true_charge_enabled()
+				? (chip->msoc >= 100 || (chip->msoc >= 99 && abs(chip->param.batt_ma) <= 260))
+				: (chip->msoc >= 99)) {
 				chip->charge_full = true;
 				qg_dbg(chip, QG_DEBUG_STATUS, "Setting charge_full (0->1) @ msoc=%d\n",
 						chip->msoc);
@@ -4860,17 +4872,24 @@ static void qg_battery_soc_smooth_tracking(struct qpnp_qg *chip)
 	int rc, batt_temp = 0;
 	static int last_batt_temp = 250;
 	bool usb_present = false;
+	bool true_chg = obsidian_chg_is_true_charge_enabled();
+	int chg_time_lim = true_chg ? 5 : CHANGE_SOC_TIME_LIMIT_20S;
+	int dis_time_lim = true_chg ? 15 : CHANGE_SOC_TIME_LIMIT_60S;
+	int force_full_soc = true_chg ? 99 : FORCE_TO_FULL_SOC;
 
 	struct timespec last_change_time = chip->param.last_soc_change_time;
+
+	obsidian_chg_update_qg_soc(chip->param.batt_raw_soc, chip->msoc,
+			CAP(0, 100, DIV_ROUND_CLOSEST(chip->cc_soc, 100)));
 
 	calculate_delta_time(&last_change_time, &time_since_last_change_sec);
 
 	if (chip->param.batt_temp > LOW_TBAT_THRESHOLD) {
 		/* Battery in normal temperture */
 		if (chip->param.batt_ma < 0 || abs(chip->param.batt_raw_soc - chip->param.batt_soc) > 2)
-			delta_time = time_since_last_change_sec / CHANGE_SOC_TIME_LIMIT_20S;
+			delta_time = time_since_last_change_sec / chg_time_lim;
 		else
-			delta_time = time_since_last_change_sec / CHANGE_SOC_TIME_LIMIT_60S;
+			delta_time = time_since_last_change_sec / dis_time_lim;
 	} else {
 		/* Battery in low temperture */
 		calculate_average_current(chip);
@@ -4892,7 +4911,7 @@ static void qg_battery_soc_smooth_tracking(struct qpnp_qg *chip)
 			chip->charge_status, chip->param.batt_ma);
 
 	if (last_batt_soc >= 0) {
-		if (last_batt_soc != FULL_SOC && chip->param.batt_raw_soc >= FORCE_TO_FULL_SOC && chip->charge_status == POWER_SUPPLY_STATUS_FULL)
+		if (last_batt_soc != FULL_SOC && chip->param.batt_raw_soc >= force_full_soc && chip->charge_status == POWER_SUPPLY_STATUS_FULL)
 			/* Unlikely status */
 			last_batt_soc = chip->param.update_now ? FULL_SOC : last_batt_soc + soc_changed;
 		else if (last_batt_soc < chip->param.batt_raw_soc && chip->param.batt_ma < MIN_CHARGING_CURRENT)

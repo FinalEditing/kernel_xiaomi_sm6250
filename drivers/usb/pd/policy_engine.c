@@ -27,6 +27,7 @@
 #include <linux/extcon.h>
 #include <linux/usb/class-dual-role.h>
 #include <linux/usb/usbpd.h>
+#include <linux/obsidian_chg.h>
 #include "usbpd.h"
 
 enum usbpd_state {
@@ -865,11 +866,16 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 		/*
 		 * set maxium allowed current for fixed pdo to 2A if request
 		 * voltage is 9V, as we should limit charger to 18W for more safety
-		 * both for charger and our device(such as charge ic inductor)
+		 * both for charger and our device(such as charge ic inductor).
+		 * When Obsidian Fast Charge is active, allow up to 3A (27W) if
+		 * the adapter explicitly advertises it in its fixed 9V PDO.
 		 */
-		if (pd->requested_voltage == PD_VBUS_MAX_VOLTAGE_LIMIT
-				&& curr >= MAX_FIXED_PDO_MA)
-			curr = MAX_FIXED_PDO_MA;
+		if (pd->requested_voltage == PD_VBUS_MAX_VOLTAGE_LIMIT) {
+			int fixed_cap_ma = obsidian_chg_unlock_pd_limits()
+				? 3000 : MAX_FIXED_PDO_MA;
+			if (curr >= fixed_cap_ma)
+				curr = fixed_cap_ma;
+		}
 
 		pd->rdo = PD_RDO_FIXED(pdo_pos, 0, mismatch, 1, 1, curr / 10,
 				max_current / 10);
@@ -883,19 +889,28 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 		}
 
 		/* if limit_pd_vbus is enabled, pd request uv will less than pd vbus max */
-		if (pd->limit_curr && ua > pd->pd_max_curr_limit) {
+		if (pd->limit_curr && ua > pd->pd_max_curr_limit &&
+				!obsidian_chg_unlock_pd_limits()) {
 			ua = pd->pd_max_curr_limit;
 		}
 
-		if ((pd->pps_weak_limit) && (ua > USBPD_WAKK_PPS_CURR_LIMIT)) {
+		if ((pd->pps_weak_limit) && (ua > USBPD_WAKK_PPS_CURR_LIMIT) &&
+				!obsidian_chg_unlock_pd_limits()) {
 			ua = USBPD_WAKK_PPS_CURR_LIMIT;
 		}
 
 		curr = ua / 1000;
 
 		/* if limit_pd_vbus is enabled, pd request uv will less than pd vbus max */
-		if (pd->limit_pd_vbus && uv > pd->pd_vbus_max_limit && !pd->verifed)
-			uv = pd->pd_vbus_max_limit;
+		if (pd->limit_pd_vbus && uv > pd->pd_vbus_max_limit && !pd->verifed) {
+			if (obsidian_chg_unlock_pd_limits()) {
+				/* Keep strict 11V input ceiling to protect SMB1398 */
+				if (uv > 11000000)
+					uv = 11000000;
+			} else {
+				uv = pd->pd_vbus_max_limit;
+			}
+		}
 
 		/*
 		 * workaround for Zimi and similar non-compliant QC4+/PPS chargers:

@@ -23,6 +23,7 @@
 #include <linux/of_batterydata.h>
 #include <linux/ktime.h>
 #include <linux/board_id.h>
+#include <linux/obsidian_chg.h>
 #include "smb5-lib.h"
 #include "smb5-reg.h"
 #include "schgm-flash.h"
@@ -893,7 +894,7 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 	if (!chg->bms_psy)
 		return 0;
 
-	if (board_33w_supported) {
+	if (board_33w_supported && !obsidian_chg_is_fast_active()) {
 	rc = power_supply_get_property(chg->bms_psy,
 				POWER_SUPPLY_PROP_AUTHENTIC, &pval);
 	if (rc < 0) {
@@ -912,12 +913,12 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 		return rc;
 	}
 
-	if (enable && pval.intval >= 90) {
+	if (enable && (pval.intval >= 90 || obsidian_chg_is_true_cv_stage())) {
 		smblib_dbg(chg, PR_MISC, "soc:%d is more than 90"
 			"do not setfastcharge mode\n", pval.intval);
 		enable = false;
 	}
-	/*if temp > 450 or temp < 150 do not set fastcharge flag*/
+	/*if temp > warm_thr or temp < 150 do not set fastcharge flag*/
 	rc = power_supply_get_property(chg->bms_psy,
 					POWER_SUPPLY_PROP_TEMP, &pval);
 	if (rc < 0) {
@@ -925,13 +926,19 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 			goto set_term;
 	}
 
-	if (enable && (pval.intval >= 450 || pval.intval <= 150)) {
+	{
+		int ffc_warm_thr = obsidian_chg_is_fast_active()
+			? obsidian_chg_get_soft_temp_dc() : 450;
+
+		if (enable && (pval.intval >= ffc_warm_thr || pval.intval <= 150)) {
 			smblib_dbg(chg, PR_MISC, "temp:%d is abort"
 							"do not setfastcharge mode\n", pval.intval);
 			enable = false;
+		}
 	}
 
-	if (enable && (lct_check_hwversion() == INDIA_HWVERSION)) {
+	if (enable && !obsidian_chg_is_fast_active() &&
+	    (lct_check_hwversion() == INDIA_HWVERSION)) {
 			smblib_dbg(chg, PR_MISC," INDIA HWVERSION do not setcharge mode\n");
 			enable = false;
 	}
@@ -963,13 +970,20 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 	}
 
 set_term:
+	if (obsidian_chg_is_true_charge_enabled())
+		termi = obsidian_chg_get_true_iterm_ma();
 	smb5_config_iterm(chg, termi, 0);
 
-	rc = vote(chg->fcc_votable, PD_VERIFED_VOTER,
-			!enable, PD_UNVERIFED_CURRENT);
+	if (obsidian_chg_is_fast_active()) {
+		rc = vote(chg->fcc_votable, PD_VERIFED_VOTER, false, 0);
+		rc = vote(chg->fv_votable, PD_VERIFED_VOTER, false, 0);
+	} else {
+		rc = vote(chg->fcc_votable, PD_VERIFED_VOTER,
+				!enable, PD_UNVERIFED_CURRENT);
 
-	rc = vote(chg->fv_votable, PD_VERIFED_VOTER,
-			!enable, PD_UNVERIFED_VOLTAGE);
+		rc = vote(chg->fv_votable, PD_VERIFED_VOTER,
+				!enable, PD_UNVERIFED_VOLTAGE);
+	}
 
 	pr_info("fastcharge mode:%d termi:%d\n", enable, termi);
 
@@ -2853,6 +2867,12 @@ static int smblib_therm_charging(struct smb_charger *chg)
 	if (chg->system_temp_level >= MAX_TEMP_LEVEL)
 		return 0;
 
+	if (obsidian_chg_is_fast_active()) {
+		vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, false, 0);
+		vote(chg->fcc_votable, THERMAL_DAEMON_VOTER, false, 0);
+		return 0;
+	}
+
 	switch (chg->real_charger_type) {
 	case POWER_SUPPLY_TYPE_USB_HVDCP:
 		thermal_icl_ua = chg->thermal_mitigation_qc2[chg->system_temp_level];
@@ -3023,6 +3043,8 @@ int smblib_set_prop_battery_charging_enabled(struct smb_charger *chg,
 	if (chg->usb_psy)
 		power_supply_changed(chg->usb_psy);
 
+	obsidian_chg_request_reeval();
+
 	return 0;
 }
 
@@ -3056,6 +3078,15 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 		return 0;
 
 	chg->system_temp_level = val->intval;
+
+	if (obsidian_chg_is_fast_active()) {
+		vote(chg->chg_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
+		if (chg->cp_disable_votable)
+			vote(chg->cp_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
+		vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, false, 0);
+		vote(chg->fcc_votable, THERMAL_DAEMON_VOTER, false, 0);
+		return 0;
+	}
 
 	if (chg->system_temp_level == chg->thermal_levels) {
 		if (!chg->cp_disable_votable)
@@ -3325,8 +3356,13 @@ int smblib_dp_dm(struct smb_charger *chg, int val)
 		if (chg->is_qc_class_a && chg->sec_cp_present) {
 			if (chg->pulse_cnt >= HIGH_NUM_PULSE_THR
 					 && !chg->high_vbus_detected) {
-				vote(chg->usb_icl_votable, QC_A_CP_ICL_MAX_VOTER, true,
-					HVDCP_CLASS_A_FOR_CP_UA);
+				if (obsidian_chg_is_turbo_active())
+					vote(chg->usb_icl_votable, QC_A_CP_ICL_MAX_VOTER, false, 0);
+				else if (obsidian_chg_is_fast_active())
+					vote(chg->usb_icl_votable, QC_A_CP_ICL_MAX_VOTER, true, 2600000);
+				else
+					vote(chg->usb_icl_votable, QC_A_CP_ICL_MAX_VOTER, true,
+						HVDCP_CLASS_A_FOR_CP_UA);
 				chg->high_vbus_detected = true;
 			}
 		}
@@ -5322,10 +5358,13 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, false, 0);
 
 		/*set the icl to PD_UNVERIFED_CURRENT when pd is not verifed*/
-		if (!chg->pd_verifed) {
+		if (!chg->pd_verifed && !obsidian_chg_is_fast_active()) {
 			rc = vote(chg->fcc_votable, PD_VERIFED_VOTER, true, PD_UNVERIFED_CURRENT);
 			if (rc < 0)
 				smblib_err(chg, "Couldn't unvote PD_VERIFED_VOTER, rc=%d\n", rc);
+		} else if (obsidian_chg_is_fast_active()) {
+			vote(chg->fcc_votable, PD_VERIFED_VOTER, false, 0);
+			vote(chg->fv_votable, PD_VERIFED_VOTER, false, 0);
 		}
 
 		/*
@@ -5354,6 +5393,7 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 		if (board_33w_supported) {
 		smblib_therm_charging(chg);
 		}
+		obsidian_chg_request_reeval();
 	} else {
 		vote(chg->usb_icl_votable, PD_VOTER, false, 0);
 		vote(chg->limited_irq_disable_votable, CHARGER_TYPE_VOTER,
@@ -6337,6 +6377,7 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 		g_touchscreen_usb_pulgin.event_callback();
 	}
 
+	obsidian_chg_notify_usb_present(vbus_rising);
 
 }
 
@@ -6653,8 +6694,11 @@ static void smblib_raise_qc3_vbus_work(struct work_struct *work)
 					|| chg->batt_profile_fcc_ua <= QC_CLASS_A_CURRENT_UA) {
 			pr_info("qc_class_a charger is detected\n");
 			chg->is_qc_class_a = true;
-			vote(chg->fcc_votable,
+			if (!obsidian_chg_is_fast_active())
+				vote(chg->fcc_votable,
 					CLASSA_QC_FCC_VOTER, true, QC_CLASS_A_CURRENT_UA);
+			else
+				vote(chg->fcc_votable, CLASSA_QC_FCC_VOTER, false, 0);
 		} else {
 			chg->is_qc_class_b = true;
 			pr_info("qc_class_b charger is detected\n");
@@ -6690,6 +6734,7 @@ static void smblib_raise_qc3_vbus_work(struct work_struct *work)
 		}
 
 		chg->raise_vbus_to_detect = false;
+		obsidian_chg_request_reeval();
 	}
 }
 
@@ -6854,7 +6899,7 @@ static void smblib_handle_hvdcp_3p0_auth_done(struct smb_charger *chg,
 		if (rc < 0)
 			pr_err("Failed to force 9V\n");
 		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
-				HVDCP2_CURRENT_UA);
+				obsidian_chg_get_hvdcp2_current_ua(HVDCP2_CURRENT_UA));
 	}
 
 	smblib_dbg(chg, PR_OEM, "IRQ: hvdcp-3p0-auth-done rising; %s detected\n",
@@ -6945,6 +6990,12 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 	switch (pst) {
 	case POWER_SUPPLY_TYPE_USB:
 		smblib_get_prop_usb_present(chg, &val);
+		if (obsidian_chg_is_usb_fast_charge()) {
+			vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
+			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
+					obsidian_chg_get_sdp_current_ua(SDP_CURRENT_UA));
+			break;
+		}
 		/*
 		 * USB_PSY will vote to increase the current to 500/900mA once
 		 * enumeration is done.
@@ -6965,13 +7016,15 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 			vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
 
 		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
-					CDP_CURRENT_UA);
+					obsidian_chg_is_fast_active() ? 2000000 : CDP_CURRENT_UA);
 		break;
 	case POWER_SUPPLY_TYPE_USB_DCP:
 		if (is_client_vote_enabled(chg->usb_icl_votable,
 							USB_PSY_VOTER))
 			vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
 		rp_ua = get_rp_based_dcp_current(chg, typec_mode);
+		if (obsidian_chg_is_fast_active())
+			rp_ua = max(rp_ua, obsidian_chg_get_dcp_current_ua(DCP_CURRENT_UA));
 		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, rp_ua);
 		break;
 	case POWER_SUPPLY_TYPE_USB_FLOAT:
@@ -6982,7 +7035,10 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 		 * limit ICL to 100mA, the USB driver will enumerate to check
 		 * if this is a SDP and appropriately set the current
 		 */
-		if (!chg->recheck_charger)
+		if (obsidian_chg_is_fast_active())
+			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
+						obsidian_chg_get_float_current_ua(FLOAT_CURRENT_UA));
+		else if (!chg->recheck_charger)
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
 						SDP_100_MA);
 		else
@@ -8174,6 +8230,18 @@ static void smblib_six_pin_batt_step_chg_work(struct work_struct *work)
 		if (is_client_vote_enabled(chg->fcc_votable,
 						SIX_PIN_VFLOAT_VOTER))
 			vote(chg->fcc_votable, SIX_PIN_VFLOAT_VOTER, false, 0);
+		return;
+	}
+
+	if (obsidian_chg_is_turbo_active() && !obsidian_chg_is_true_cv_stage()) {
+		if (is_client_vote_enabled(chg->fv_votable, SIX_PIN_VFLOAT_VOTER))
+			vote(chg->fv_votable, SIX_PIN_VFLOAT_VOTER, false, 0);
+		if (is_client_vote_enabled(chg->fcc_votable, SIX_PIN_VFLOAT_VOTER))
+			vote(chg->fcc_votable, SIX_PIN_VFLOAT_VOTER, false, 0);
+		if (is_client_vote_enabled(chg->fcc_votable, HIGH_VBAT_VOTER))
+			vote(chg->fcc_votable, HIGH_VBAT_VOTER, false, 0);
+		schedule_delayed_work(&chg->six_pin_batt_step_chg_work,
+				msecs_to_jiffies(STEP_CHG_DELAYED_MONITOR_MS));
 		return;
 	}
 

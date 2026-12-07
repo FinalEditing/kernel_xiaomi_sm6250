@@ -17,6 +17,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/power_supply.h>
+#include <linux/obsidian_chg.h>
 #include <uapi/linux/qg.h>
 #include <uapi/linux/qg-profile.h>
 #include "fg-alg.h"
@@ -140,7 +141,7 @@ static int qg_process_tcss_soc(struct qpnp_qg *chip, int sys_soc)
 	int soc_ibat, wt_ibat, wt_sys;
 	union power_supply_propval prop = {0, };
 
-	if (!chip->dt.tcss_enable)
+	if (!chip->dt.tcss_enable || obsidian_chg_is_true_charge_enabled())
 		goto exit_soc_scale;
 
 	if (chip->sys_soc < (chip->dt.tcss_entry_soc * 100))

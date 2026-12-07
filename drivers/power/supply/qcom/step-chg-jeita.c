@@ -20,12 +20,11 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/pmic-voter.h>
+#include <linux/obsidian_chg.h>
 #include "step-chg-jeita.h"
 #include "smb5-lib.h"
 
-#define STEP_CHG_VOTER		"STEP_CHG_VOTER"
 #define JEITA_VOTER		"JEITA_VOTER"
-#define DYNAMIC_FV_VOTER	"DYNAMIC_FV_VOTER"
 #define BATT_PROFILE_VOTER	"BATT_PROFILE_VOTER"
 
 #define is_between(left, right, value) \
@@ -610,7 +609,8 @@ static int handle_step_chg_config(struct step_chg_info *chip)
 	else
 		chip->step_chg_enable = pval.intval;
 
-	if (!chip->step_chg_enable || !chip->step_chg_cfg_valid) {
+	if (!chip->step_chg_enable || !chip->step_chg_cfg_valid ||
+	    (obsidian_chg_is_turbo_active() && !obsidian_chg_is_true_cv_stage())) {
 		if (chip->fcc_votable)
 			vote(chip->fcc_votable, STEP_CHG_VOTER, false, 0);
 		goto update_time;
@@ -687,7 +687,8 @@ static int handle_dynamic_fv(struct step_chg_info *chip)
 	else
 		chip->dynamic_fv_enable = pval.intval;
 
-	if (!chip->dynamic_fv_enable || !chip->dynamic_fv_cfg_valid) {
+	if (!chip->dynamic_fv_enable || !chip->dynamic_fv_cfg_valid ||
+	    obsidian_chg_is_true_charge_enabled()) {
 		/*need recovery some setting*/
 		if (chip->fv_votable)
 			vote(chip->fv_votable, DYNAMIC_FV_VOTER, false, 0);
@@ -801,23 +802,47 @@ static int handle_jeita(struct step_chg_info *chip)
 	}
 
 	temp = pval.intval;
-	/* should disable/enable cp(smb1395) when soft jeita trigger and clear */
-	if (chip->six_pin_battery || (lct_check_hwversion() == VDF_HWVERSION)
-		 || (lct_check_hwversion() == JAPAN_HWVERSION)) {
-		if (!chip->cp_disable_votable)
-			chip->cp_disable_votable = find_votable("CP_DISABLE");
+	{
+		bool fc_fast = obsidian_chg_is_fast_active();
+		bool fc_turbo = obsidian_chg_is_turbo_active();
+		int cp_warm_thr = fc_fast ? obsidian_chg_get_soft_temp_dc() : BATT_CP_WARM_THRESHOLD;
+		int batt_warm_thr = fc_fast ? obsidian_chg_get_soft_temp_dc() : BATT_WARM_THRESHOLD;
 
-		/* Keep FCC/FV limits active, but defer fast-charge mode changes. */
-		if (!chip->cp_disable_votable)
-			skip_fastcharge_mode = true;
-		else if (temp <= BATT_CP_COOL_THRESHOLD ||
-			 temp >= BATT_CP_WARM_THRESHOLD)
-			vote(chip->cp_disable_votable, JEITA_VOTER, true, 0);
-		else if (temp > BATT_CP_COOL_THRESHOLD +
-				chip->jeita_fv_config->param.hysteresis &&
-			 temp < BATT_CP_WARM_THRESHOLD -
-				chip->jeita_fv_config->param.hysteresis)
-			vote(chip->cp_disable_votable, JEITA_VOTER, false, 0);
+		/* should disable/enable cp(smb1395) when soft jeita trigger and clear */
+		if (chip->six_pin_battery || (lct_check_hwversion() == VDF_HWVERSION)
+			 || (lct_check_hwversion() == JAPAN_HWVERSION)) {
+			if (!chip->cp_disable_votable)
+				chip->cp_disable_votable = find_votable("CP_DISABLE");
+
+			/* Keep FCC/FV limits active, but defer fast-charge mode changes. */
+			if (!chip->cp_disable_votable)
+				skip_fastcharge_mode = true;
+			else if (temp <= BATT_CP_COOL_THRESHOLD ||
+				 temp >= cp_warm_thr)
+				vote(chip->cp_disable_votable, JEITA_VOTER, true, 0);
+			else if (temp > BATT_CP_COOL_THRESHOLD +
+					chip->jeita_fv_config->param.hysteresis &&
+				 temp < cp_warm_thr -
+					chip->jeita_fv_config->param.hysteresis)
+				vote(chip->cp_disable_votable, JEITA_VOTER, false, 0);
+		}
+
+		/* In Turbo mode inside the safe thermal window, let OBSIDIAN_CRIT_VOTER guard extremes */
+		if (fc_turbo && temp > BATT_COOL_THRESHOLD && temp < batt_warm_thr) {
+			if (!chip->fcc_votable)
+				chip->fcc_votable = find_votable("FCC");
+			if (!chip->fv_votable)
+				chip->fv_votable = find_votable("FV");
+			if (!chip->usb_icl_votable)
+				chip->usb_icl_votable = find_votable("USB_ICL");
+			if (chip->fcc_votable)
+				vote(chip->fcc_votable, JEITA_VOTER, false, 0);
+			if (chip->fv_votable)
+				vote(chip->fv_votable, JEITA_VOTER, false, 0);
+			if (chip->usb_icl_votable)
+				vote(chip->usb_icl_votable, JEITA_VOTER, false, 0);
+			goto update_time;
+		}
 	}
 
 	rc = get_val(chip->jeita_fcc_config->fcc_cfg,
@@ -882,7 +907,12 @@ static int handle_jeita(struct step_chg_info *chip)
 
 		if ((real_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5)
 					|| (pval.intval == HVDCP3_CLASS_B_27W)
-					|| (pd_authen_result == 1)) {
+					|| (pd_authen_result == 1)
+					|| (obsidian_chg_is_fast_active() &&
+					    (real_type == POWER_SUPPLY_TYPE_USB_PD ||
+					     real_type == POWER_SUPPLY_TYPE_USB_HVDCP_3))) {
+			int warm_thr = obsidian_chg_is_fast_active()
+				? obsidian_chg_get_soft_temp_dc() : BATT_WARM_THRESHOLD;
 			rc = power_supply_get_property(chip->bms_psy,
 				POWER_SUPPLY_PROP_FASTCHARGE_MODE, &pval);
 			if (rc < 0) {
@@ -891,7 +921,7 @@ static int handle_jeita(struct step_chg_info *chip)
 			}
 			fastcharge_mode = pval.intval;
 
-			if ((temp >= BATT_WARM_THRESHOLD || temp <= BATT_COOL_THRESHOLD)
+			if ((temp >= warm_thr || temp <= BATT_COOL_THRESHOLD)
 						&& fastcharge_mode) {
 				pr_debug("temp:%d disable fastcharge mode\n", temp);
 				pval.intval = false;
@@ -901,7 +931,7 @@ static int handle_jeita(struct step_chg_info *chip)
 					pr_err("Set fastcharge mode failed, rc=%d\n", rc);
 					return rc;
 				}
-			} else if ((temp < BATT_WARM_THRESHOLD - chip->jeita_fv_config->param.hysteresis)
+			} else if ((temp < warm_thr - chip->jeita_fv_config->param.hysteresis)
 						&& (temp > BATT_COOL_THRESHOLD + chip->jeita_fv_config->param.hysteresis)
 							&& !fastcharge_mode) {
 				pr_debug("temp:%d enable fastcharge mode\n", temp);

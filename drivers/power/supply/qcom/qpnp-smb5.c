@@ -31,6 +31,7 @@
 #include "smb5-lib.h"
 #include "schgm-flash.h"
 #include <linux/board_id.h>
+#include <linux/obsidian_chg.h>
 #ifdef CONFIG_DEBUG_USB
 #undef dev_dbg
 #undef pr_debug
@@ -4235,6 +4236,8 @@ static int smb5_probe(struct platform_device *pdev)
 		schedule_delayed_work(&chg->reg_work, 30 * HZ);
 	}
 
+	obsidian_chg_register_smb5(chg);
+
 	pr_info("QPNP SMB5 probed successfully\n");
 
 	return rc;
@@ -4252,6 +4255,8 @@ static int smb5_remove(struct platform_device *pdev)
 {
 	struct smb5 *chip = platform_get_drvdata(pdev);
 	struct smb_charger *chg = &chip->chg;
+
+	obsidian_chg_unregister_smb5(chg);
 
 	/* force enable APSD */
 	smblib_masked_write(chg, USBIN_OPTIONS_1_CFG_REG,
