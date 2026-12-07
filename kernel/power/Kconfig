@@ -344,6 +344,15 @@ config OBSIDIAN_WAKELOCK_BLOCKER
 	  The default blocklist is empty at boot; rules are configured from
 	  userspace (e.g. Obsidian Studio).
 
+config OBSIDIAN_WAKEUP_REASON
+	bool "Expose /sys/kernel/wakeup_reasons without PM_DEBUG overhead"
+	depends on SUSPEND
+	default n
+	help
+	  Compiles kernel/power/wakeup_reason.o so last_resume_reason and
+	  last_suspend_time are readable in sysfs without enabling
+	  CONFIG_PM_DEBUG or -DDEBUG verbose power logging.
+
 config PM_GENERIC_DOMAINS_SLEEP
 	def_bool y
 	depends on PM_SLEEP && PM_GENERIC_DOMAINS

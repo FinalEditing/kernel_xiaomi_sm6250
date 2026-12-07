@@ -16,4 +16,6 @@ obj-$(CONFIG_PM_WAKELOCKS)	+= wakelock.o
 
 obj-$(CONFIG_MAGIC_SYSRQ)	+= poweroff.o
 
-obj-$(CONFIG_PM_DEBUG)	+= wakeup_reason.o
+ifneq ($(filter y,$(CONFIG_PM_DEBUG) $(CONFIG_OBSIDIAN_WAKEUP_REASON)),)
+obj-y				+= wakeup_reason.o
+endif

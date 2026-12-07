@@ -20,7 +20,7 @@
 
 #define MAX_SUSPEND_ABORT_LEN 256
 
-#if defined(CONFIG_SUSPEND) && defined (CONFIG_PM_DEBUG)
+#if defined(CONFIG_SUSPEND) && (defined(CONFIG_PM_DEBUG) || defined(CONFIG_OBSIDIAN_WAKEUP_REASON))
 void log_irq_wakeup_reason(int irq);
 void log_threaded_irq_wakeup_reason(int irq, int parent_irq);
 void log_suspend_abort_reason(const char *fmt, ...);
