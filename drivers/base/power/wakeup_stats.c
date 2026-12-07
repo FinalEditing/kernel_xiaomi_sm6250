@@ -110,6 +110,19 @@ static ssize_t prevent_suspend_time_ms_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(prevent_suspend_time_ms);
 
+#ifdef CONFIG_OBSIDIAN_WAKELOCK_BLOCKER
+static ssize_t blocked_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct wakeup_source *ws = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", ws->blocked ? 1 : 0);
+}
+static DEVICE_ATTR_RO(blocked);
+
+wakeup_attr(blocked_count);
+#endif
+
 static struct attribute *wakeup_source_attrs[] = {
 	&dev_attr_name.attr,
 	&dev_attr_active_count.attr,
@@ -121,6 +134,10 @@ static struct attribute *wakeup_source_attrs[] = {
 	&dev_attr_max_time_ms.attr,
 	&dev_attr_last_change_ms.attr,
 	&dev_attr_prevent_suspend_time_ms.attr,
+#ifdef CONFIG_OBSIDIAN_WAKELOCK_BLOCKER
+	&dev_attr_blocked.attr,
+	&dev_attr_blocked_count.attr,
+#endif
 	NULL,
 };
 ATTRIBUTE_GROUPS(wakeup_source);

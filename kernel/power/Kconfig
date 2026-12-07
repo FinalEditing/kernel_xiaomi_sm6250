@@ -330,6 +330,20 @@ config WQ_POWER_EFFICIENT_DEFAULT
 
 	  If in doubt, say N.
 
+config OBSIDIAN_WAKELOCK_BLOCKER
+	bool "Obsidian / Boeffla-compatible Wakelock Blocker v2.0"
+	depends on PM_SLEEP
+	default n
+	help
+	  Exposes /sys/class/misc/boeffla_wakelock_blocker/ with RCU lock-free
+	  O(1) per-wakeup_source blocking, optional trailing '*' prefix
+	  wildcards, per-source blocked/blocked_count sysfs stats, force_relax,
+	  and strict_safety protection for critical system, display, power-key,
+	  USB-PD, and Obsidian FastChargePro charging wakeup sources.
+
+	  The default blocklist is empty at boot; rules are configured from
+	  userspace (e.g. Obsidian Studio).
+
 config PM_GENERIC_DOMAINS_SLEEP
 	def_bool y
 	depends on PM_SLEEP && PM_GENERIC_DOMAINS

@@ -71,9 +71,15 @@ struct wakeup_source {
 	unsigned long		relax_count;
 	unsigned long		expire_count;
 	unsigned long		wakeup_count;
+#ifdef CONFIG_OBSIDIAN_WAKELOCK_BLOCKER
+	unsigned long		blocked_count;
+#endif
 	struct device		*dev;
 	bool			active:1;
 	bool			autosleep_enabled:1;
+#ifdef CONFIG_OBSIDIAN_WAKELOCK_BLOCKER
+	bool			blocked:1;
+#endif
 };
 
 #ifdef CONFIG_PM_SLEEP

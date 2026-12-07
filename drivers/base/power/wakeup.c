@@ -24,6 +24,7 @@
 #include <linux/irqdesc.h>
 
 #include "power.h"
+#include "boeffla_wl_blocker.h"
 
 #ifndef CONFIG_SUSPEND
 suspend_state_t pm_suspend_target_state;
@@ -172,6 +173,9 @@ static void wakeup_source_record(struct wakeup_source *ws)
 		deleted_ws.expire_count += ws->expire_count;
 		deleted_ws.wakeup_count += ws->wakeup_count;
 	}
+#ifdef CONFIG_OBSIDIAN_WAKELOCK_BLOCKER
+	deleted_ws.blocked_count += ws->blocked_count;
+#endif
 
 	spin_unlock_irqrestore(&deleted_ws.lock, flags);
 }
@@ -214,6 +218,10 @@ void wakeup_source_add(struct wakeup_source *ws)
 	spin_lock_init(&ws->lock);
 	setup_timer(&ws->timer, pm_wakeup_timer_fn, (unsigned long)ws);
 	ws->active = false;
+#ifdef CONFIG_OBSIDIAN_WAKELOCK_BLOCKER
+	ws->blocked = obsidian_wl_should_block(ws->name);
+	ws->blocked_count = 0;
+#endif
 
 	spin_lock_irqsave(&events_lock, flags);
 	list_add_rcu(&ws->entry, &wakeup_sources);
@@ -631,6 +639,15 @@ void __pm_stay_awake(struct wakeup_source *ws)
 
 	spin_lock_irqsave(&ws->lock, flags);
 
+#ifdef CONFIG_OBSIDIAN_WAKELOCK_BLOCKER
+	if (unlikely(ws->blocked)) {
+		ws->blocked_count++;
+		obsidian_wl_account_block(ws->name);
+		spin_unlock_irqrestore(&ws->lock, flags);
+		return;
+	}
+#endif
+
 	wakeup_source_report_event(ws, false);
 	del_timer(&ws->timer);
 	ws->timer_expires = 0;
@@ -818,6 +835,14 @@ void pm_wakeup_ws_event(struct wakeup_source *ws, unsigned int msec, bool hard)
 		return;
 
 	spin_lock_irqsave(&ws->lock, flags);
+
+#ifdef CONFIG_OBSIDIAN_WAKELOCK_BLOCKER
+	if (unlikely(ws->blocked)) {
+		ws->blocked_count++;
+		obsidian_wl_account_block(ws->name);
+		goto unlock;
+	}
+#endif
 
 	wakeup_source_report_event(ws, hard);
 
@@ -1179,3 +1204,85 @@ static int __init wakeup_sources_debugfs_init(void)
 }
 
 postcore_initcall(wakeup_sources_debugfs_init);
+
+#ifdef CONFIG_OBSIDIAN_WAKELOCK_BLOCKER
+void wakeup_sources_sync_blocker(void)
+{
+	struct wakeup_source *ws;
+	unsigned long flags;
+	int srcuidx;
+
+	srcuidx = srcu_read_lock(&wakeup_srcu);
+	list_for_each_entry_rcu(ws, &wakeup_sources, entry) {
+		bool should = obsidian_wl_should_block(ws->name);
+
+		spin_lock_irqsave(&ws->lock, flags);
+		ws->blocked = should;
+		if (should && ws->active)
+			wakeup_source_deactivate(ws);
+		spin_unlock_irqrestore(&ws->lock, flags);
+	}
+	srcu_read_unlock(&wakeup_srcu, srcuidx);
+}
+
+int wakeup_sources_force_relax(const char *target, bool strict_safety)
+{
+	struct wakeup_source *ws;
+	unsigned long flags;
+	bool relax_all_blocked;
+	int relaxed = 0;
+	int srcuidx;
+
+	if (!target || !target[0])
+		return -EINVAL;
+
+	relax_all_blocked = strcmp(target, "*blocked*") == 0;
+	if (!relax_all_blocked && strict_safety &&
+	    obsidian_wl_is_critical_name(target))
+		return -EACCES;
+
+	srcuidx = srcu_read_lock(&wakeup_srcu);
+	list_for_each_entry_rcu(ws, &wakeup_sources, entry) {
+		if (!ws->name)
+			continue;
+
+		if (relax_all_blocked) {
+			spin_lock_irqsave(&ws->lock, flags);
+			if (ws->blocked && ws->active) {
+				wakeup_source_deactivate(ws);
+				relaxed++;
+			}
+			spin_unlock_irqrestore(&ws->lock, flags);
+		} else if (strcmp(ws->name, target) == 0) {
+			spin_lock_irqsave(&ws->lock, flags);
+			if (ws->active) {
+				wakeup_source_deactivate(ws);
+				relaxed++;
+			}
+			spin_unlock_irqrestore(&ws->lock, flags);
+		}
+	}
+	srcu_read_unlock(&wakeup_srcu, srcuidx);
+
+	return relaxed;
+}
+
+void wakeup_sources_reset_blocked_stats(void)
+{
+	struct wakeup_source *ws;
+	unsigned long flags;
+	int srcuidx;
+
+	srcuidx = srcu_read_lock(&wakeup_srcu);
+	list_for_each_entry_rcu(ws, &wakeup_sources, entry) {
+		spin_lock_irqsave(&ws->lock, flags);
+		ws->blocked_count = 0;
+		spin_unlock_irqrestore(&ws->lock, flags);
+	}
+	srcu_read_unlock(&wakeup_srcu, srcuidx);
+
+	spin_lock_irqsave(&deleted_ws.lock, flags);
+	deleted_ws.blocked_count = 0;
+	spin_unlock_irqrestore(&deleted_ws.lock, flags);
+}
+#endif /* CONFIG_OBSIDIAN_WAKELOCK_BLOCKER */
