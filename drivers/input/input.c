@@ -394,8 +394,9 @@ static void input_handle_event(struct input_dev *dev,
 #if defined(CONFIG_KSU_SUSFS) && !defined(CONFIG_KSU_MANUAL_HOOK)
 	if (static_branch_unlikely(&ksu_is_input_hook_enabled))
 		ksu_handle_input_handle_event(&type, &code, &value);
-#elif defined(CONFIG_KSU_MANUAL_HOOK)
-	ksu_handle_input_handle_event(&type, &code, &value);
+#elif defined(CONFIG_KSU_MANUAL_HOOK) && !defined(CONFIG_KSU_DISABLE_SAFEMODE)
+	if (unlikely(type == EV_KEY && code == KEY_VOLUMEDOWN && value == 1))
+		ksu_handle_input_handle_event(&type, &code, &value);
 #endif
 
 	if (disposition != INPUT_IGNORE_EVENT && type != EV_SYN)
