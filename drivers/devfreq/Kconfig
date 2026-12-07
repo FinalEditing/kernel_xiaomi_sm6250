@@ -296,6 +296,15 @@ config DEVFREQ_CPU_LLCC_DDR_BW_BOOST_FREQ
 
 endif
 
+config ADRENO_IDLER
+	bool "Simple GPU idling algorithm for Adreno TZ"
+	depends on DEVFREQ_GOV_QCOM_ADRENO_TZ
+	default y
+	help
+	  Adreno Idler reduces unnecessary mid/high GPU frequency residency
+	  during light workloads while preserving full msm_adreno_tz ramp-up
+	  performance for heavy rendering and gaming.
+
 source "drivers/devfreq/event/Kconfig"
 
 endif # PM_DEVFREQ
