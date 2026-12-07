@@ -105,6 +105,9 @@ enum print_reason {
 #define OVERHEAT_LIMIT_VOTER		"OVERHEAT_LIMIT_VOTER"
 
 #define CC_UN_COMPLIANT_VOTER		"CC_UN_COMPLIANT_VOTER"
+#define OBSIDIAN_CRIT_VOTER		"OBSIDIAN_CRIT_VOTER"
+#define OBSIDIAN_CUSTOM_FCC_VOTER	"OBSIDIAN_CUSTOM_FCC_VOTER"
+#define OBSIDIAN_TRUE_CV_VOTER		"OBSIDIAN_TRUE_CV_VOTER"
 
 #define BOOST_BACK_STORM_COUNT	3
 #define WEAK_CHG_STORM_COUNT	8
@@ -1029,6 +1032,7 @@ int smblib_get_irq_status(struct smb_charger *chg,
 int smblib_get_qc3_main_icl_offset(struct smb_charger *chg, int *offset_ua);
 
 int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable);
+int smb5_config_iterm(struct smb_charger *chg, int hi_thresh, int low_thresh);
 int smblib_get_fastcharge_mode(struct smb_charger *chg);
 
 int smblib_init(struct smb_charger *chg);
