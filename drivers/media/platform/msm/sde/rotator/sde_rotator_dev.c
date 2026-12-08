@@ -1963,8 +1963,12 @@ static int sde_rotator_querycap(struct file *file,
 	cap->bus_info[0] = 0;
 	strlcpy(cap->driver, SDE_ROTATOR_DRV_NAME, sizeof(cap->driver));
 	strlcpy(cap->card, SDE_ROTATOR_DRV_NAME, sizeof(cap->card));
-	cap->device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_M2M |
-			V4L2_CAP_VIDEO_OUTPUT | V4L2_CAP_VIDEO_CAPTURE;
+	/*
+	 * Report standard V4L2 M2M capability without standalone VIDEO_OUTPUT
+	 * so userspace UVC webcam scanners (Android DeviceAsWebcam) do not
+	 * misidentify sde_rotator as the UVC gadget V4L2 output node.
+	 */
+	cap->device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_M2M;
 	cap->capabilities = cap->device_caps | V4L2_CAP_DEVICE_CAPS;
 
 	return 0;

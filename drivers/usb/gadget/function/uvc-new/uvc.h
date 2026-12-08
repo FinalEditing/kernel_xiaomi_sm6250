@@ -160,6 +160,7 @@ struct uvc_device {
 	struct usb_request *control_req;
 	void *control_buf;
 	bool enable_interrupt_ep;
+	bool iad_class_set;
 
 	unsigned int streaming_intf;
 

@@ -801,6 +801,19 @@ uvc_function_bind(struct usb_configuration *c, struct usb_function *f)
 		goto v4l2_error;
 	}
 
+	/*
+	 * UVC uses an Interface Association Descriptor (IAD). Advertise
+	 * Miscellaneous / Common / IAD (0xEF/0x02/0x01) when userspace
+	 * Gadget HAL leaves the composite device class zeroed.
+	 */
+	if (!cdev->desc.bDeviceClass && !cdev->desc.bDeviceSubClass &&
+	    !cdev->desc.bDeviceProtocol) {
+		cdev->desc.bDeviceClass = USB_CLASS_MISC;
+		cdev->desc.bDeviceSubClass = 0x02;
+		cdev->desc.bDeviceProtocol = 0x01;
+		uvc->iad_class_set = true;
+	}
+
 	return 0;
 
 v4l2_error:
@@ -970,6 +983,13 @@ static void uvc_function_unbind(struct usb_configuration *c,
 	kfree(uvc->control_buf);
 
 	usb_free_all_descriptors(f);
+
+	if (uvc->iad_class_set) {
+		cdev->desc.bDeviceClass = 0;
+		cdev->desc.bDeviceSubClass = 0;
+		cdev->desc.bDeviceProtocol = 0;
+		uvc->iad_class_set = false;
+	}
 }
 
 static struct usb_function *uvc_alloc(struct usb_function_instance *fi)
