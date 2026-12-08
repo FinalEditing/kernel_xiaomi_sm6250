@@ -35,6 +35,7 @@
 #include "step-chg-jeita.h"
 
 #define OBSIDIAN_MONITOR_PERIOD_MS	3000
+#define OBSIDIAN_MONITOR_FULL_PERIOD_MS	30000
 #define OBSIDIAN_MAX_FCC_33W_MA		6000
 #define OBSIDIAN_MAX_FCC_18W_MA		3600
 #define OBSIDIAN_MIN_CUSTOM_FCC_MA	1000
@@ -54,6 +55,7 @@ struct obsidian_chg_state {
 
 	/* Locklessly readable live state */
 	atomic_t usb_present;
+	atomic_t charge_done;
 	atomic_t guard_state;		/* enum obsidian_chg_guard_state */
 	atomic_t stage;			/* enum obsidian_chg_stage */
 	atomic_t qg_raw_soc;		/* 0..100 */
@@ -76,6 +78,7 @@ static struct obsidian_chg_state ochg = {
 	.custom_fcc_ma = ATOMIC_INIT(0),
 	.crit_temp_c = ATOMIC_INIT(OBSIDIAN_CHG_CRIT_TEMP_DEF_C),
 	.usb_present = ATOMIC_INIT(0),
+	.charge_done = ATOMIC_INIT(0),
 	.guard_state = ATOMIC_INIT(OBSIDIAN_GUARD_OK),
 	.stage = ATOMIC_INIT(OBSIDIAN_STAGE_IDLE),
 	.qg_raw_soc = ATOMIC_INIT(-1),
@@ -301,22 +304,24 @@ static int obsidian_get_board_max_fv_uv(struct smb_charger *chg)
 	return 4480000;
 }
 
+static inline void obsidian_unvote_if_enabled(struct votable *votable,
+					      const char *client)
+{
+	if (votable && is_client_vote_enabled(votable, client))
+		vote(votable, client, false, 0);
+}
+
 static void obsidian_clear_custom_votes(struct smb_charger *chg)
 {
 	if (!chg)
 		return;
-	if (chg->fcc_votable) {
-		vote(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, false, 0);
-		vote(chg->fcc_votable, OBSIDIAN_CUSTOM_FCC_VOTER, false, 0);
-	}
-	if (chg->fv_votable)
-		vote(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER, false, 0);
-	if (chg->chg_disable_votable)
-		vote(chg->chg_disable_votable, OBSIDIAN_CRIT_VOTER, false, 0);
+	obsidian_unvote_if_enabled(chg->fcc_votable, OBSIDIAN_CRIT_VOTER);
+	obsidian_unvote_if_enabled(chg->fcc_votable, OBSIDIAN_CUSTOM_FCC_VOTER);
+	obsidian_unvote_if_enabled(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER);
+	obsidian_unvote_if_enabled(chg->chg_disable_votable, OBSIDIAN_CRIT_VOTER);
 	if (!chg->cp_disable_votable)
 		chg->cp_disable_votable = find_votable("CP_DISABLE");
-	if (chg->cp_disable_votable)
-		vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, false, 0);
+	obsidian_unvote_if_enabled(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER);
 }
 
 static void obsidian_apply_icl_for_adapter(struct smb_charger *chg, int mode)
@@ -328,9 +333,9 @@ static void obsidian_apply_icl_for_adapter(struct smb_charger *chg, int mode)
 
 	/* Never interfere with PD negotiated ICL via SW_ICL_MAX_VOTER */
 	if (chg->pd_active) {
-		vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, false, 0);
-		vote(chg->usb_icl_votable, THERMAL_THROTTLE_VOTER, false, 0);
-		vote(chg->usb_icl_votable, PD_VERIFED_VOTER, false, 0);
+		obsidian_unvote_if_enabled(chg->usb_icl_votable, THERMAL_DAEMON_VOTER);
+		obsidian_unvote_if_enabled(chg->usb_icl_votable, THERMAL_THROTTLE_VOTER);
+		obsidian_unvote_if_enabled(chg->usb_icl_votable, PD_VERIFED_VOTER);
 		return;
 	}
 
@@ -338,39 +343,42 @@ static void obsidian_apply_icl_for_adapter(struct smb_charger *chg, int mode)
 	case POWER_SUPPLY_TYPE_USB:
 		if (atomic_read(&ochg.usb_fast_charge)) {
 			target_icl = obsidian_chg_get_sdp_current_ua(SDP_CURRENT_UA);
-			vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
+			obsidian_unvote_if_enabled(chg->usb_icl_votable, USB_PSY_VOTER);
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, target_icl);
 		}
 		break;
 	case POWER_SUPPLY_TYPE_USB_FLOAT:
 		if (mode >= OBSIDIAN_CHG_MODE_FAST) {
 			target_icl = obsidian_chg_get_float_current_ua(FLOAT_CURRENT_UA);
-			vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
-			vote(chg->usb_icl_votable, DCP_VOTER, false, 0);
+			obsidian_unvote_if_enabled(chg->usb_icl_votable, USB_PSY_VOTER);
+			obsidian_unvote_if_enabled(chg->usb_icl_votable, DCP_VOTER);
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, target_icl);
 		}
 		break;
 	case POWER_SUPPLY_TYPE_USB_DCP:
 		if (mode >= OBSIDIAN_CHG_MODE_FAST) {
 			target_icl = obsidian_chg_get_dcp_current_ua(DCP_CURRENT_UA);
-			vote(chg->usb_icl_votable, DCP_VOTER, false, 0);
+			obsidian_unvote_if_enabled(chg->usb_icl_votable, DCP_VOTER);
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, target_icl);
 		}
 		break;
 	case POWER_SUPPLY_TYPE_USB_CDP:
 		if (mode >= OBSIDIAN_CHG_MODE_FAST) {
 			target_icl = (mode >= OBSIDIAN_CHG_MODE_TURBO) ? 2400000 : 2000000;
-			vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
+			obsidian_unvote_if_enabled(chg->usb_icl_votable, USB_PSY_VOTER);
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, target_icl);
 		}
 		break;
 	case POWER_SUPPLY_TYPE_USB_HVDCP:
 		if (mode >= OBSIDIAN_CHG_MODE_FAST) {
 			target_icl = obsidian_chg_get_hvdcp2_current_ua(HVDCP2_CURRENT_UA);
-			vote(chg->usb_icl_votable, HVDCP2_ICL_VOTER,
-			     mode == OBSIDIAN_CHG_MODE_FAST, target_icl);
-			vote(chg->usb_icl_votable, QC2_UNSUPPORTED_VOTER,
-			     mode == OBSIDIAN_CHG_MODE_FAST, target_icl);
+			if (mode == OBSIDIAN_CHG_MODE_FAST) {
+				vote(chg->usb_icl_votable, HVDCP2_ICL_VOTER, true, target_icl);
+				vote(chg->usb_icl_votable, QC2_UNSUPPORTED_VOTER, true, target_icl);
+			} else {
+				obsidian_unvote_if_enabled(chg->usb_icl_votable, HVDCP2_ICL_VOTER);
+				obsidian_unvote_if_enabled(chg->usb_icl_votable, QC2_UNSUPPORTED_VOTER);
+			}
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, target_icl);
 		}
 		break;
@@ -379,7 +387,8 @@ static void obsidian_apply_icl_for_adapter(struct smb_charger *chg, int mode)
 			target_icl = (mode >= OBSIDIAN_CHG_MODE_TURBO) ? 3200000 : 3000000;
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, target_icl);
 			if (mode >= OBSIDIAN_CHG_MODE_TURBO)
-				vote(chg->usb_icl_votable, QC_A_CP_ICL_MAX_VOTER, false, 0);
+				obsidian_unvote_if_enabled(chg->usb_icl_votable,
+							   QC_A_CP_ICL_MAX_VOTER);
 			else
 				vote(chg->usb_icl_votable, QC_A_CP_ICL_MAX_VOTER, true, 2600000);
 		}
@@ -394,12 +403,12 @@ static void obsidian_apply_icl_for_adapter(struct smb_charger *chg, int mode)
 	}
 
 	if (mode >= OBSIDIAN_CHG_MODE_FAST) {
-		vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, false, 0);
-		vote(chg->usb_icl_votable, THERMAL_THROTTLE_VOTER, false, 0);
+		obsidian_unvote_if_enabled(chg->usb_icl_votable, THERMAL_DAEMON_VOTER);
+		obsidian_unvote_if_enabled(chg->usb_icl_votable, THERMAL_THROTTLE_VOTER);
 		/* Unlock non-compliant clone cables safely (AICL protects adapter) */
 		if (mode >= OBSIDIAN_CHG_MODE_TURBO) {
-			vote(chg->usb_icl_votable, CC_UN_COMPLIANT_VOTER, false, 0);
-			vote(chg->fcc_votable, CC_UN_COMPLIANT_VOTER, false, 0);
+			obsidian_unvote_if_enabled(chg->usb_icl_votable, CC_UN_COMPLIANT_VOTER);
+			obsidian_unvote_if_enabled(chg->fcc_votable, CC_UN_COMPLIANT_VOTER);
 		} else if (is_client_vote_enabled(chg->usb_icl_votable, CC_UN_COMPLIANT_VOTER)) {
 			vote(chg->usb_icl_votable, CC_UN_COMPLIANT_VOTER, true, 2400000);
 			vote(chg->fcc_votable, CC_UN_COMPLIANT_VOTER, true, 2400000);
@@ -420,7 +429,7 @@ static void obsidian_chg_evaluate_locked(void)
 	int batt_temp = 250, batt_mv = 4000, batt_soc = 50, raw_soc = 50;
 	int usb_pres = 0, guard = OBSIDIAN_GUARD_OK, stage = OBSIDIAN_STAGE_IDLE;
 	int board_fcc_ua, board_fv_uv;
-	bool bypass_active = false;
+	bool bypass_active = false, chg_done = false;
 
 	if (!chg)
 		return;
@@ -436,6 +445,7 @@ static void obsidian_chg_evaluate_locked(void)
 		ochg.crit_latched = false;
 		ochg.cold_latched = false;
 		ochg.true_cv_applied = false;
+		atomic_set(&ochg.charge_done, 0);
 		atomic_set(&ochg.guard_state, OBSIDIAN_GUARD_OK);
 		atomic_set(&ochg.stage, OBSIDIAN_STAGE_IDLE);
 		obsidian_clear_custom_votes(chg);
@@ -495,10 +505,10 @@ static void obsidian_chg_evaluate_locked(void)
 		return;
 	}
 
-	if (chg->chg_disable_votable)
-		vote(chg->chg_disable_votable, OBSIDIAN_CRIT_VOTER, false, 0);
+	obsidian_unvote_if_enabled(chg->chg_disable_votable, OBSIDIAN_CRIT_VOTER);
 
 	if (guard == OBSIDIAN_GUARD_BYPASS) {
+		atomic_set(&ochg.charge_done, 0);
 		atomic_set(&ochg.stage, OBSIDIAN_STAGE_IDLE);
 		return;
 	}
@@ -530,10 +540,32 @@ static void obsidian_chg_evaluate_locked(void)
 		if (chg->cp_disable_votable)
 			vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, true, 0);
 	} else {
-		if (chg->fcc_votable)
-			vote(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, false, 0);
-		if (chg->cp_disable_votable)
-			vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, false, 0);
+		obsidian_unvote_if_enabled(chg->fcc_votable, OBSIDIAN_CRIT_VOTER);
+		obsidian_unvote_if_enabled(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER);
+	}
+
+	/*
+	 * 2.5. Quiesce cleanly at 100% / TERMINATE_CHARGE so we never fight
+	 * SMB5 BSM mode, CHG_TERMINATION_WA, or pl_fv_vote_callback recharge.
+	 */
+	if (smblib_get_prop_batt_charge_done(chg, &pval) == 0 && pval.intval)
+		chg_done = true;
+	else if (smblib_get_prop_batt_status(chg, &pval) == 0 &&
+		 pval.intval == POWER_SUPPLY_STATUS_FULL)
+		chg_done = true;
+	atomic_set(&ochg.charge_done, chg_done ? 1 : 0);
+
+	if (chg_done) {
+		atomic_set(&ochg.stage, OBSIDIAN_STAGE_TRUE_CV);
+		if (chg->support_ffc && smblib_get_fastcharge_mode(chg) == 1)
+			smblib_set_fastcharge_mode(chg, false);
+		if (true_chg && chg->fv_votable &&
+		    !is_client_vote_enabled(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER))
+			vote(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER, true,
+			     OBSIDIAN_CHG_TRUE_CV_FV_UV);
+		else if (!true_chg)
+			obsidian_unvote_if_enabled(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER);
+		return;
 	}
 
 	/* 3. Two-Stage True-Charge State Machine */
@@ -564,7 +596,7 @@ static void obsidian_chg_evaluate_locked(void)
 	 * True-Charge capacity when true_charge_enabled is active.
 	 */
 	if (true_chg && chg->fv_votable) {
-		vote(chg->fv_votable, DYNAMIC_FV_VOTER, false, 0);
+		obsidian_unvote_if_enabled(chg->fv_votable, DYNAMIC_FV_VOTER);
 		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, board_fv_uv);
 	}
 
@@ -574,13 +606,16 @@ static void obsidian_chg_evaluate_locked(void)
 			vote(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER, true,
 			     OBSIDIAN_CHG_TRUE_CV_FV_UV);
 		if (!ochg.true_cv_applied) {
+			/* Disable FFC cleanly on Stage 2 entry instead of at 100% */
+			if (chg->support_ffc &&
+			    smblib_get_fastcharge_mode(chg) == 1)
+				smblib_set_fastcharge_mode(chg, false);
 			smb5_config_iterm(chg, OBSIDIAN_CHG_TRUE_ITERM_MA, 0);
 			atomic_set(&ochg.last_iterm_ma, -OBSIDIAN_CHG_TRUE_ITERM_MA);
 			ochg.true_cv_applied = true;
 		}
 	} else {
-		if (chg->fv_votable)
-			vote(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER, false, 0);
+		obsidian_unvote_if_enabled(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER);
 		if (ochg.true_cv_applied) {
 			int restore_iterm = chg->chg_term_current_thresh_hi_from_dts;
 
@@ -596,43 +631,40 @@ static void obsidian_chg_evaluate_locked(void)
 	if (mode >= OBSIDIAN_CHG_MODE_FAST && batt_temp > OBSIDIAN_CHG_COLD_SLOW_DC) {
 		/* Always unlock thermal daemon, PD unverified, regional J6A, and QC3.5/Class-A caps */
 		if (chg->fcc_votable) {
-			vote(chg->fcc_votable, THERMAL_DAEMON_VOTER, false, 0);
-			vote(chg->fcc_votable, PD_VERIFED_VOTER, false, 0);
-			vote(chg->fcc_votable, J6A_INDIA_FCC_VOTER, false, 0);
-			vote(chg->fcc_votable, J6A_GLOBAL_FCC_VOTER, false, 0);
-			vote(chg->fcc_votable, INDIA_FCC_VOTER, false, 0);
-			vote(chg->fcc_votable, FCC_MAX_QC3P5_VOTER, false, 0);
-			vote(chg->fcc_votable, CLASSA_QC_FCC_VOTER, false, 0);
+			obsidian_unvote_if_enabled(chg->fcc_votable, THERMAL_DAEMON_VOTER);
+			obsidian_unvote_if_enabled(chg->fcc_votable, PD_VERIFED_VOTER);
+			obsidian_unvote_if_enabled(chg->fcc_votable, J6A_INDIA_FCC_VOTER);
+			obsidian_unvote_if_enabled(chg->fcc_votable, J6A_GLOBAL_FCC_VOTER);
+			obsidian_unvote_if_enabled(chg->fcc_votable, INDIA_FCC_VOTER);
+			obsidian_unvote_if_enabled(chg->fcc_votable, FCC_MAX_QC3P5_VOTER);
+			obsidian_unvote_if_enabled(chg->fcc_votable, CLASSA_QC_FCC_VOTER);
 			vote(chg->fcc_votable, BATT_PROFILE_VOTER, true, board_fcc_ua);
 		}
 		if (chg->fv_votable) {
-			vote(chg->fv_votable, PD_VERIFED_VOTER, false, 0);
-			vote(chg->fv_votable, J6A_INDIA_FV_VOTER, false, 0);
+			obsidian_unvote_if_enabled(chg->fv_votable, PD_VERIFED_VOTER);
+			obsidian_unvote_if_enabled(chg->fv_votable, J6A_INDIA_FV_VOTER);
 		}
-		if (chg->chg_disable_votable)
-			vote(chg->chg_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
-		if (chg->cp_disable_votable)
-			vote(chg->cp_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
+		obsidian_unvote_if_enabled(chg->chg_disable_votable, THERMAL_DAEMON_VOTER);
+		obsidian_unvote_if_enabled(chg->cp_disable_votable, THERMAL_DAEMON_VOTER);
 
 		/* Unlock ICL across ALL adapter types (PD/PPS, QC2/3/3.5, DCP, FLOAT, Clone) */
 		obsidian_apply_icl_for_adapter(chg, mode);
 
-		/* Mode 2 (Max Turbo): also unlock step-chg, six-pin, and mid-range JEITA throttles */
-		if (mode >= OBSIDIAN_CHG_MODE_TURBO) {
-			if (chg->fcc_votable) {
-				vote(chg->fcc_votable, STEP_CHG_VOTER, false, 0);
-				vote(chg->fcc_votable, SIX_PIN_VFLOAT_VOTER, false, 0);
-				vote(chg->fcc_votable, HIGH_VBAT_VOTER, false, 0);
-				vote(chg->fcc_votable, JEITA_VOTER, false, 0);
-			}
-			if (chg->fv_votable) {
-				vote(chg->fv_votable, SIX_PIN_VFLOAT_VOTER, false, 0);
-				vote(chg->fv_votable, JEITA_VOTER, false, 0);
-			}
-			if (chg->usb_icl_votable)
-				vote(chg->usb_icl_votable, JEITA_VOTER, false, 0);
-			if (chg->cp_disable_votable)
-				vote(chg->cp_disable_votable, JEITA_VOTER, false, 0);
+		/*
+		 * Mode 2 (Max Turbo): unlock step-chg, six-pin, and mid-range
+		 * JEITA throttles during Stage 1 bulk charge only; preserve
+		 * stock step/vfloat/JEITA protections once in Stage 2 True-CV.
+		 */
+		if (mode >= OBSIDIAN_CHG_MODE_TURBO &&
+		    stage != OBSIDIAN_STAGE_TRUE_CV) {
+			obsidian_unvote_if_enabled(chg->fcc_votable, STEP_CHG_VOTER);
+			obsidian_unvote_if_enabled(chg->fcc_votable, SIX_PIN_VFLOAT_VOTER);
+			obsidian_unvote_if_enabled(chg->fcc_votable, HIGH_VBAT_VOTER);
+			obsidian_unvote_if_enabled(chg->fcc_votable, JEITA_VOTER);
+			obsidian_unvote_if_enabled(chg->fv_votable, SIX_PIN_VFLOAT_VOTER);
+			obsidian_unvote_if_enabled(chg->fv_votable, JEITA_VOTER);
+			obsidian_unvote_if_enabled(chg->usb_icl_votable, JEITA_VOTER);
+			obsidian_unvote_if_enabled(chg->cp_disable_votable, JEITA_VOTER);
 		}
 
 		/*
@@ -659,7 +691,8 @@ static void obsidian_chg_evaluate_locked(void)
 
 			vote(chg->fcc_votable, OBSIDIAN_CUSTOM_FCC_VOTER, true, cap_ua);
 		} else {
-			vote(chg->fcc_votable, OBSIDIAN_CUSTOM_FCC_VOTER, false, 0);
+			obsidian_unvote_if_enabled(chg->fcc_votable,
+						   OBSIDIAN_CUSTOM_FCC_VOTER);
 		}
 	}
 }
@@ -667,16 +700,19 @@ static void obsidian_chg_evaluate_locked(void)
 static void obsidian_chg_monitor_fn(struct work_struct *work)
 {
 	bool keep_running = false;
+	unsigned int next_ms = OBSIDIAN_MONITOR_PERIOD_MS;
 
 	mutex_lock(&ochg.lock);
 	obsidian_chg_evaluate_locked();
 	keep_running = atomic_read(&ochg.usb_present) != 0;
+	if (atomic_read(&ochg.charge_done))
+		next_ms = OBSIDIAN_MONITOR_FULL_PERIOD_MS;
 	mutex_unlock(&ochg.lock);
 
 	/* Zero idle wakeups: reschedule ONLY while USB charger is connected */
 	if (keep_running)
 		schedule_delayed_work(&ochg.monitor_work,
-				      msecs_to_jiffies(OBSIDIAN_MONITOR_PERIOD_MS));
+				      msecs_to_jiffies(next_ms));
 }
 
 void obsidian_chg_notify_usb_present(bool present)
@@ -966,7 +1002,8 @@ static ssize_t status_show(struct kobject *kobj,
 		"iterm_ma=%d\n"
 		"real_type=%s\n"
 		"pd_verifed=%d\n"
-		"ffc_active=%d\n",
+		"ffc_active=%d\n"
+		"charge_done=%d\n",
 		atomic_read(&ochg.mode),
 		atomic_read(&ochg.true_charge),
 		atomic_read(&ochg.usb_fast_charge),
@@ -996,7 +1033,8 @@ static ssize_t status_show(struct kobject *kobj,
 		atomic_read(&ochg.last_iterm_ma),
 		real_type_s,
 		pd_verifed,
-		ffc_active);
+		ffc_active,
+		atomic_read(&ochg.charge_done));
 }
 
 static struct kobj_attribute fast_charge_mode_attr =

@@ -21,7 +21,7 @@
 
 #include <linux/pmic-voter.h>
 
-#define NUM_MAX_CLIENTS		32
+#define NUM_MAX_CLIENTS		64
 #define DEBUG_FORCE_CLIENT	"DEBUG_FORCE_CLIENT"
 
 static DEFINE_SPINLOCK(votable_list_slock);
@@ -115,12 +115,6 @@ static void vote_min(struct votable *votable, int client_id,
 		}
 	}
 
-	if (strcmp(votable->name, "QG_WS") != 0) {
-		if(votable->votes[i].enabled)
-			pr_info("%s: val: %d\n", votable->client_strs[i],
-					votable->votes[i].value);
-	}
-
 	if (*eff_id == -EINVAL)
 		*eff_res = -EINVAL;
 }
@@ -156,6 +150,22 @@ static void vote_max(struct votable *votable, int client_id,
 		*eff_res = -EINVAL;
 }
 
+static int lookup_client_id(struct votable *votable, const char *client_str)
+{
+	int i;
+
+	for (i = 0; i < votable->num_clients; i++) {
+		char *str = READ_ONCE(votable->client_strs[i]);
+
+		if (!str)
+			break;
+		if (strcmp(str, client_str) == 0)
+			return i;
+	}
+
+	return -EINVAL;
+}
+
 static int get_client_id(struct votable *votable, const char *client_str)
 {
 	int i;
@@ -169,10 +179,12 @@ static int get_client_id(struct votable *votable, const char *client_str)
 	/* new client */
 	for (i = 0; i < votable->num_clients; i++) {
 		if (!votable->client_strs[i]) {
-			votable->client_strs[i]
-				= kstrdup(client_str, GFP_KERNEL);
-			if (!votable->client_strs[i])
+			char *dup = kstrdup(client_str, GFP_KERNEL);
+
+			if (!dup)
 				return -ENOMEM;
+			smp_wmb();
+			WRITE_ONCE(votable->client_strs[i], dup);
 			return i;
 		}
 	}
@@ -249,7 +261,7 @@ bool is_client_vote_enabled_locked(struct votable *votable,
 	if (!votable || !client_str)
 		return false;
 
-	client_id = get_client_id(votable, client_str);
+	client_id = lookup_client_id(votable, client_str);
 	if (client_id < 0)
 		return false;
 
@@ -288,9 +300,9 @@ int get_client_vote_locked(struct votable *votable, const char *client_str)
 	if (!votable || !client_str)
 		return -EINVAL;
 
-	client_id = get_client_id(votable, client_str);
+	client_id = lookup_client_id(votable, client_str);
 	if (client_id < 0)
-		return -EINVAL;
+		return (votable->type == VOTE_SET_ANY) ? 0 : -EINVAL;
 
 	if ((votable->type != VOTE_SET_ANY)
 		&& !votable->votes[client_id].enabled)

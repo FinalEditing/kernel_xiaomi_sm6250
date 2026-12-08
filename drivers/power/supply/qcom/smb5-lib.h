@@ -603,6 +603,8 @@ struct smb_charger {
 	struct delayed_work	pr_lock_clear_work;
 	struct delayed_work	six_pin_batt_step_chg_work;
 	struct delayed_work     charger_soc_decimal;
+	struct delayed_work	chg_done_relax_work;
+	atomic_t		chg_done_handled;
 
 	struct alarm		lpd_recheck_timer;
 	struct alarm		moisture_protection_alarm;

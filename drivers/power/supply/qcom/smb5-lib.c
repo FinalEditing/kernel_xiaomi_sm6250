@@ -2399,7 +2399,7 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 	if (rc < 0)
 		smblib_err(chg, "Couldn't read SOC value, rc=%d\n", rc);
 
-	if (get_client_vote_locked(chg->usb_icl_votable, JEITA_VOTER) == 0) {
+	if (get_client_vote(chg->usb_icl_votable, JEITA_VOTER) == 0) {
 		/* show charging when JEITA_VOTER 0mA is vote to improve user experience */
 		if (pval.intval != POWER_SUPPLY_HEALTH_OVERHEAT
 					&& pval.intval != POWER_SUPPLY_HEALTH_COLD) {
@@ -2449,7 +2449,7 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 	 * If charge termination WA is active and has suspended charging, then
 	 * continue reporting charging status as FULL.
 	 */
-	if (is_client_vote_enabled_locked(chg->usb_icl_votable,
+	if (is_client_vote_enabled(chg->usb_icl_votable,
 						CHG_TERMINATION_VOTER)) {
 		val->intval = POWER_SUPPLY_STATUS_FULL;
 		return 0;
@@ -2665,6 +2665,66 @@ int smblib_get_prop_batt_iterm(struct smb_charger *chg,
 	return rc;
 }
 
+#define CHG_DONE_AWAKE_RELAX_MS		15000
+
+static void smblib_chg_done_relax_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+						chg_done_relax_work.work);
+	int rc;
+	u8 stat;
+
+	if (!atomic_read(&chg->chg_done_handled))
+		return;
+
+	rc = smblib_read(chg, BATTERY_CHARGER_STATUS_1_REG, &stat);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't read BATTERY_CHARGER_STATUS_1 rc=%d\n",
+			rc);
+		return;
+	}
+
+	if ((stat & BATTERY_CHARGER_STATUS_MASK) != TERMINATE_CHARGE) {
+		atomic_set(&chg->chg_done_handled, 0);
+		return;
+	}
+
+	if (chg->support_ffc && smblib_get_fastcharge_mode(chg) == 1)
+		smblib_set_fastcharge_mode(chg, false);
+
+	vote(chg->awake_votable, CHG_AWAKE_VOTER, false, 0);
+}
+
+static void smblib_handle_charge_done(struct smb_charger *chg, bool done)
+{
+	union power_supply_propval pval = {0, };
+
+	if (done) {
+		if (atomic_cmpxchg(&chg->chg_done_handled, 0, 1) == 0) {
+			/* Disable FFC once on termination transition */
+			if (chg->support_ffc &&
+			    smblib_get_fastcharge_mode(chg) == 1)
+				smblib_set_fastcharge_mode(chg, false);
+
+			/*
+			 * Allow QG status/cap-learning and obsidian_chg to
+			 * settle cleanly before relaxing CHG_AWAKE_VOTER into
+			 * first s2idle with USB VBUS attached.
+			 */
+			mod_delayed_work(system_wq, &chg->chg_done_relax_work,
+					msecs_to_jiffies(CHG_DONE_AWAKE_RELAX_MS));
+			obsidian_chg_request_reeval();
+		}
+	} else if (!is_client_vote_enabled(chg->usb_icl_votable,
+					   CHG_TERMINATION_VOTER) &&
+		   atomic_xchg(&chg->chg_done_handled, 0) != 0) {
+		cancel_delayed_work(&chg->chg_done_relax_work);
+		if (smblib_get_prop_usb_present(chg, &pval) == 0 && pval.intval)
+			vote(chg->awake_votable, CHG_AWAKE_VOTER, true, 0);
+		obsidian_chg_request_reeval();
+	}
+}
+
 int smblib_get_prop_batt_charge_done(struct smb_charger *chg,
 					union power_supply_propval *val)
 {
@@ -2681,15 +2741,9 @@ int smblib_get_prop_batt_charge_done(struct smb_charger *chg,
 	stat = stat & BATTERY_CHARGER_STATUS_MASK;
 	val->intval = (stat == TERMINATE_CHARGE);
 
-	/*	if charge is done, clear CHG_AWAKE_VOTER */
-	if (val->intval == 1) {
-		/*disable FFC when charge done*/
-		if (chg->support_ffc) {
-			if (smblib_get_fastcharge_mode(chg) == 1)
-				rc = smblib_set_fastcharge_mode(chg, false);
-		}
-		vote(chg->awake_votable, CHG_AWAKE_VOTER, false, 0);
-	}
+	/* One-shot fallback if termination was already latched before IRQ */
+	if (val->intval == 1 && atomic_read(&chg->chg_done_handled) == 0)
+		smblib_handle_charge_done(chg, true);
 
 	return 0;
 }
@@ -4025,18 +4079,18 @@ int smblib_get_prop_usb_online(struct smb_charger *chg,
 	int rc = 0;
 	u8 stat;
 
-	if (get_client_vote_locked(chg->usb_icl_votable, USER_VOTER) == 0) {
+	if (get_client_vote(chg->usb_icl_votable, USER_VOTER) == 0) {
 		val->intval = false;
 		return rc;
 	}
 
-	if (get_client_vote_locked(chg->usb_icl_votable, JEITA_VOTER) == 0) {
+	if (get_client_vote(chg->usb_icl_votable, JEITA_VOTER) == 0) {
 		/* show online when JEITA_VOTER 0mA is vote to improve user experience */
 		val->intval = true;
 		return rc;
 	}
 
-	if (is_client_vote_enabled_locked(chg->usb_icl_votable,
+	if (is_client_vote_enabled(chg->usb_icl_votable,
 					CHG_TERMINATION_VOTER)) {
 		rc = smblib_get_prop_usb_present(chg, val);
 		return rc;
@@ -5635,7 +5689,7 @@ int smblib_get_charge_current(struct smb_charger *chg,
 
 	if (chg->pd_active) {
 		*total_current_ua =
-			get_client_vote_locked(chg->usb_icl_votable, PD_VOTER);
+			get_client_vote(chg->usb_icl_votable, PD_VOTER);
 		return rc;
 	}
 
@@ -5863,6 +5917,8 @@ irqreturn_t chg_state_change_irq_handler(int irq, void *data)
 	}
 
 	stat = stat & BATTERY_CHARGER_STATUS_MASK;
+
+	smblib_handle_charge_done(chg, stat == TERMINATE_CHARGE);
 
 	if (chg->wa_flags & CHG_TERMINATION_WA)
 		smblib_eval_chg_termination(chg, stat);
@@ -6193,6 +6249,8 @@ void smblib_usb_plugin_hard_reset_locked(struct smb_charger *chg)
 	vbus_rising = (bool)(stat & USBIN_PLUGIN_RT_STS_BIT);
 
 	if (vbus_rising) {
+		atomic_set(&chg->chg_done_handled, 0);
+		cancel_delayed_work(&chg->chg_done_relax_work);
 		/* hold chg_awake wakeup source when charger is present */
 		vote(chg->awake_votable, CHG_AWAKE_VOTER, true, 0);
 		/* Remove FCC_STEPPER 1.5A init vote to allow FCC ramp up */
@@ -6226,6 +6284,8 @@ void smblib_usb_plugin_hard_reset_locked(struct smb_charger *chg)
 		}
 
 		/* clear chg_awake wakeup source when charger is absent */
+		atomic_set(&chg->chg_done_handled, 0);
+		cancel_delayed_work(&chg->chg_done_relax_work);
 		vote(chg->awake_votable, CHG_AWAKE_VOTER, false, 0);
 
 		/* Force 1500mA FCC on USB removal if fcc stepper is enabled */
@@ -6259,6 +6319,8 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 						chg->chg_freq.freq_removal);
 
 	if (vbus_rising) {
+		atomic_set(&chg->chg_done_handled, 0);
+		cancel_delayed_work(&chg->chg_done_relax_work);
 		cancel_delayed_work_sync(&chg->pr_swap_detach_work);
 		vote(chg->awake_votable, DETACH_DETECT_VOTER, false, 0);
 		/* hold a wakeup source when charger is present */
@@ -6352,6 +6414,8 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 		chg->precheck_charger_type = POWER_SUPPLY_TYPE_UNKNOWN;
 
 		/* clear chg_awake wakeup source when charger is absent */
+		atomic_set(&chg->chg_done_handled, 0);
+		cancel_delayed_work(&chg->chg_done_relax_work);
 		vote(chg->awake_votable, CHG_AWAKE_VOTER, false, 0);
 
 		smblib_update_usb_type(chg);
@@ -9574,6 +9638,8 @@ int smblib_init(struct smb_charger *chg)
 	if (board_33w_supported) {
 	INIT_DELAYED_WORK(&chg->charger_soc_decimal, smblib_charger_soc_decimal);
 	}
+	atomic_set(&chg->chg_done_handled, 0);
+	INIT_DELAYED_WORK(&chg->chg_done_relax_work, smblib_chg_done_relax_work);
 	if (chg->wa_flags & CHG_TERMINATION_WA) {
 		INIT_WORK(&chg->chg_termination_work,
 					smblib_chg_termination_work);
@@ -9730,6 +9796,7 @@ int smblib_deinit(struct smb_charger *chg)
 		if (board_33w_supported) {
 		cancel_delayed_work_sync(&chg->charger_soc_decimal);
 		}
+		cancel_delayed_work_sync(&chg->chg_done_relax_work);
 		if (chg->reg_dump_enable) {
 			cancel_delayed_work_sync(&chg->reg_work);
 		}
