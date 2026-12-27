@@ -72,6 +72,7 @@ struct obsidian_chg_state {
 	bool cold_latched;
 	bool ov_latched;
 	bool ov_cp_latched;
+	bool ov_hard_latched;
 	unsigned long ov_hold_until;
 	bool true_cv_applied;
 };
@@ -452,6 +453,7 @@ static void obsidian_chg_evaluate_locked(void)
 		ochg.cold_latched = false;
 		ochg.ov_latched = false;
 		ochg.ov_cp_latched = false;
+		ochg.ov_hard_latched = false;
 		ochg.ov_hold_until = 0;
 		ochg.true_cv_applied = false;
 		atomic_set(&ochg.charge_done, 0);
@@ -549,8 +551,9 @@ static void obsidian_chg_evaluate_locked(void)
 		if (chg->cp_disable_votable)
 			vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, true, 0);
 	} else {
-		obsidian_unvote_if_enabled(chg->fcc_votable, OBSIDIAN_CRIT_VOTER);
-		if (!ochg.ov_cp_latched)
+		if (!ochg.ov_latched)
+			obsidian_unvote_if_enabled(chg->fcc_votable, OBSIDIAN_CRIT_VOTER);
+		if (!ochg.ov_cp_latched && !ochg.ov_latched)
 			obsidian_unvote_if_enabled(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER);
 	}
 
@@ -620,16 +623,22 @@ static void obsidian_chg_evaluate_locked(void)
 		if (batt_mv >= OBSIDIAN_CHG_OV_HARD_CLAMP_MV) {
 			ochg.ov_latched = true;
 			ochg.ov_cp_latched = true;
+			ochg.ov_hard_latched = true;
 			ochg.ov_hold_until = jiffies + msecs_to_jiffies(30000);
 		} else if (stage == OBSIDIAN_STAGE_TRUE_CV &&
 			   batt_mv >= OBSIDIAN_CHG_OV_CV_CLAMP_MV) {
 			ochg.ov_latched = true;
+			ochg.ov_cp_latched = true;
 			ochg.ov_hold_until = jiffies + msecs_to_jiffies(30000);
-			if (batt_mv >= 4480)
-				ochg.ov_cp_latched = true;
 		} else if (ochg.ov_latched && batt_mv <= OBSIDIAN_CHG_OV_CLEAR_MV &&
 			   time_after_eq(jiffies, ochg.ov_hold_until)) {
-			ochg.ov_latched = false;
+			if (ochg.ov_hard_latched) {
+				ochg.ov_hard_latched = false;
+				pr_info("OV hard clamp stepped up to 1500mA: vbat=%dmV\n",
+					batt_mv);
+			} else if (!ochg.ov_cp_latched) {
+				ochg.ov_latched = false;
+			}
 		}
 
 		if (!prev_cp_latch && ochg.ov_cp_latched) {
@@ -643,13 +652,12 @@ static void obsidian_chg_evaluate_locked(void)
 			pr_info("OV clamp cleared: vbat=%dmV\n", batt_mv);
 
 		if (ochg.ov_latched) {
-			int ov_fcc_ua = (batt_mv >= OBSIDIAN_CHG_OV_HARD_CLAMP_MV ||
-					 stage != OBSIDIAN_STAGE_TRUE_CV)
-					? 1000000 : 1500000;
+			int ov_fcc_ua = ochg.ov_hard_latched ? 1000000 : 1500000;
 
+			stage = OBSIDIAN_STAGE_TRUE_CV;
 			guard = OBSIDIAN_GUARD_OV_CLAMP;
 			atomic_set(&ochg.guard_state, guard);
-			atomic_set(&ochg.stage, OBSIDIAN_STAGE_TRUE_CV);
+			atomic_set(&ochg.stage, stage);
 			if (chg->support_ffc && smblib_get_fastcharge_mode(chg) == 1)
 				smblib_set_fastcharge_mode(chg, false);
 			if (chg->fcc_votable)
