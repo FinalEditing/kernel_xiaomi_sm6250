@@ -36,7 +36,7 @@
 #include "smb5-reg.h"
 #include "step-chg-jeita.h"
 
-#define OBSIDIAN_MONITOR_PERIOD_MS	3000
+#define OBSIDIAN_MONITOR_PERIOD_MS	1000
 #define OBSIDIAN_MONITOR_FULL_PERIOD_MS	30000
 #define OBSIDIAN_MAX_FCC_33W_MA		6000
 #define OBSIDIAN_MAX_FCC_18W_MA		3600
@@ -71,6 +71,8 @@ struct obsidian_chg_state {
 	bool crit_latched;
 	bool cold_latched;
 	bool ov_latched;
+	bool ov_cp_latched;
+	unsigned long ov_hold_until;
 	bool true_cv_applied;
 };
 
@@ -449,6 +451,8 @@ static void obsidian_chg_evaluate_locked(void)
 		ochg.crit_latched = false;
 		ochg.cold_latched = false;
 		ochg.ov_latched = false;
+		ochg.ov_cp_latched = false;
+		ochg.ov_hold_until = 0;
 		ochg.true_cv_applied = false;
 		atomic_set(&ochg.charge_done, 0);
 		atomic_set(&ochg.guard_state, OBSIDIAN_GUARD_OK);
@@ -546,7 +550,8 @@ static void obsidian_chg_evaluate_locked(void)
 			vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, true, 0);
 	} else {
 		obsidian_unvote_if_enabled(chg->fcc_votable, OBSIDIAN_CRIT_VOTER);
-		obsidian_unvote_if_enabled(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER);
+		if (!ochg.ov_cp_latched)
+			obsidian_unvote_if_enabled(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER);
 	}
 
 	/*
@@ -610,14 +615,29 @@ static void obsidian_chg_evaluate_locked(void)
 	{
 		static unsigned long ov_last_log_jiffies;
 		bool prev_ov = ochg.ov_latched;
+		bool prev_cp_latch = ochg.ov_cp_latched;
 
-		if (batt_mv >= OBSIDIAN_CHG_OV_HARD_CLAMP_MV)
+		if (batt_mv >= OBSIDIAN_CHG_OV_HARD_CLAMP_MV) {
 			ochg.ov_latched = true;
-		else if (stage == OBSIDIAN_STAGE_TRUE_CV &&
-			 batt_mv >= OBSIDIAN_CHG_OV_CV_CLAMP_MV)
+			ochg.ov_cp_latched = true;
+			ochg.ov_hold_until = jiffies + msecs_to_jiffies(30000);
+		} else if (stage == OBSIDIAN_STAGE_TRUE_CV &&
+			   batt_mv >= OBSIDIAN_CHG_OV_CV_CLAMP_MV) {
 			ochg.ov_latched = true;
-		else if (ochg.ov_latched && batt_mv <= OBSIDIAN_CHG_OV_CLEAR_MV)
+			ochg.ov_hold_until = jiffies + msecs_to_jiffies(30000);
+			if (batt_mv >= 4480)
+				ochg.ov_cp_latched = true;
+		} else if (ochg.ov_latched && batt_mv <= OBSIDIAN_CHG_OV_CLEAR_MV &&
+			   time_after_eq(jiffies, ochg.ov_hold_until)) {
 			ochg.ov_latched = false;
+		}
+
+		if (!prev_cp_latch && ochg.ov_cp_latched) {
+			if (chg->cp_disable_votable)
+				vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, true, 0);
+			pr_info("OV CP latch set: disabling charge pump for session (vbat=%dmV)\n",
+				batt_mv);
+		}
 
 		if (prev_ov && !ochg.ov_latched)
 			pr_info("OV clamp cleared: vbat=%dmV\n", batt_mv);
