@@ -19,6 +19,7 @@
 #define pr_fmt(fmt) "obsidian_chg: " fmt
 
 #include <linux/atomic.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kobject.h>
 #include <linux/module.h>
@@ -32,6 +33,7 @@
 #include <linux/workqueue.h>
 
 #include "smb5-lib.h"
+#include "smb5-reg.h"
 #include "step-chg-jeita.h"
 
 #define OBSIDIAN_MONITOR_PERIOD_MS	3000
@@ -68,6 +70,7 @@ struct obsidian_chg_state {
 	int board_max_fv_uv;
 	bool crit_latched;
 	bool cold_latched;
+	bool ov_latched;
 	bool true_cv_applied;
 };
 
@@ -256,6 +259,7 @@ static const char *obsidian_guard_str(int g)
 	case OBSIDIAN_GUARD_CRIT_STOP:	return "CRIT_STOP";
 	case OBSIDIAN_GUARD_COLD_STOP:	return "COLD_STOP";
 	case OBSIDIAN_GUARD_BYPASS:	return "BYPASS";
+	case OBSIDIAN_GUARD_OV_CLAMP:	return "OV_CLAMP";
 	default:			return "OK";
 	}
 }
@@ -444,6 +448,7 @@ static void obsidian_chg_evaluate_locked(void)
 	if (!usb_pres) {
 		ochg.crit_latched = false;
 		ochg.cold_latched = false;
+		ochg.ov_latched = false;
 		ochg.true_cv_applied = false;
 		atomic_set(&ochg.charge_done, 0);
 		atomic_set(&ochg.guard_state, OBSIDIAN_GUARD_OK);
@@ -559,12 +564,17 @@ static void obsidian_chg_evaluate_locked(void)
 		atomic_set(&ochg.stage, OBSIDIAN_STAGE_TRUE_CV);
 		if (chg->support_ffc && smblib_get_fastcharge_mode(chg) == 1)
 			smblib_set_fastcharge_mode(chg, false);
-		if (true_chg && chg->fv_votable &&
-		    !is_client_vote_enabled(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER))
-			vote(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER, true,
-			     OBSIDIAN_CHG_TRUE_CV_FV_UV);
-		else if (!true_chg)
+		if (true_chg && chg->fv_votable) {
+			if (!is_client_vote_enabled(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER))
+				vote(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER, true,
+				     OBSIDIAN_CHG_TRUE_CV_FV_UV);
+			if (get_client_vote(chg->fv_votable, BATT_PROFILE_VOTER) !=
+			    OBSIDIAN_CHG_TRUE_CV_FV_UV)
+				vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
+				     OBSIDIAN_CHG_TRUE_CV_FV_UV);
+		} else if (!true_chg) {
 			obsidian_unvote_if_enabled(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER);
+		}
 		return;
 	}
 
@@ -581,7 +591,8 @@ static void obsidian_chg_evaluate_locked(void)
 		} else {
 			if (raw_soc >= OBSIDIAN_CHG_TRUE_CV_ENTER_SOC ||
 			    batt_soc >= OBSIDIAN_CHG_TRUE_CV_ENTER_SOC ||
-			    batt_mv >= OBSIDIAN_CHG_TRUE_CV_ENTER_MV)
+			    batt_mv >= OBSIDIAN_CHG_TRUE_CV_ENTER_MV ||
+			    batt_mv >= OBSIDIAN_CHG_OV_BULK_EXIT_MV)
 				stage = OBSIDIAN_STAGE_TRUE_CV;
 			else
 				stage = OBSIDIAN_STAGE_BULK;
@@ -592,12 +603,73 @@ static void obsidian_chg_evaluate_locked(void)
 	atomic_set(&ochg.stage, stage);
 
 	/*
-	 * Ensure DYNAMIC_FV_VOTER aging penalty (4.40V cap) does not starve
-	 * True-Charge capacity when true_charge_enabled is active.
+	 * Terminal-voltage overshoot protection (real cell VBAT guard).
+	 * Hard clamp >= 4490mV in any stage; Stage 2 CV clamp >= 4470mV;
+	 * hysteresis release <= 4445mV.
+	 */
+	{
+		static unsigned long ov_last_log_jiffies;
+		bool prev_ov = ochg.ov_latched;
+
+		if (batt_mv >= OBSIDIAN_CHG_OV_HARD_CLAMP_MV)
+			ochg.ov_latched = true;
+		else if (stage == OBSIDIAN_STAGE_TRUE_CV &&
+			 batt_mv >= OBSIDIAN_CHG_OV_CV_CLAMP_MV)
+			ochg.ov_latched = true;
+		else if (ochg.ov_latched && batt_mv <= OBSIDIAN_CHG_OV_CLEAR_MV)
+			ochg.ov_latched = false;
+
+		if (prev_ov && !ochg.ov_latched)
+			pr_info("OV clamp cleared: vbat=%dmV\n", batt_mv);
+
+		if (ochg.ov_latched) {
+			int ov_fcc_ua = (batt_mv >= OBSIDIAN_CHG_OV_HARD_CLAMP_MV ||
+					 stage != OBSIDIAN_STAGE_TRUE_CV)
+					? 1000000 : 1500000;
+
+			guard = OBSIDIAN_GUARD_OV_CLAMP;
+			atomic_set(&ochg.guard_state, guard);
+			atomic_set(&ochg.stage, OBSIDIAN_STAGE_TRUE_CV);
+			if (chg->support_ffc && smblib_get_fastcharge_mode(chg) == 1)
+				smblib_set_fastcharge_mode(chg, false);
+			if (chg->fcc_votable)
+				vote(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, true, ov_fcc_ua);
+			if (chg->cp_disable_votable)
+				vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, true, 0);
+			if (chg->fv_votable) {
+				vote(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER, true,
+				     OBSIDIAN_CHG_TRUE_CV_FV_UV);
+				vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
+				     OBSIDIAN_CHG_TRUE_CV_FV_UV);
+			}
+			if (!ochg.true_cv_applied) {
+				smb5_config_iterm(chg, OBSIDIAN_CHG_TRUE_ITERM_MA, 0);
+				atomic_set(&ochg.last_iterm_ma, -OBSIDIAN_CHG_TRUE_ITERM_MA);
+				ochg.true_cv_applied = true;
+			}
+			if (!prev_ov ||
+			    time_after(jiffies, ov_last_log_jiffies + msecs_to_jiffies(60000))) {
+				pr_info("OV clamp active: vbat=%dmV stage=%d fcc=%dmA\n",
+					batt_mv, stage, ov_fcc_ua / 1000);
+				ov_last_log_jiffies = jiffies;
+			}
+			return;
+		}
+	}
+
+	/*
+	 * Keep BATT_PROFILE_VOTER at 4.45V rated ceiling outside active
+	 * Stage 1 FFC so end-of-charge never drives 4.48V unnecessarily.
+	 * Do not override DYNAMIC_FV_VOTER here (respect aging control).
 	 */
 	if (true_chg && chg->fv_votable) {
-		obsidian_unvote_if_enabled(chg->fv_votable, DYNAMIC_FV_VOTER);
-		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, board_fv_uv);
+		int ffc_on = chg->support_ffc &&
+			     smblib_get_fastcharge_mode(chg) == 1;
+		int target_fv = (stage == OBSIDIAN_STAGE_BULK && ffc_on)
+				? board_fv_uv : OBSIDIAN_CHG_TRUE_CV_FV_UV;
+
+		if (get_client_vote(chg->fv_votable, BATT_PROFILE_VOTER) != target_fv)
+			vote(chg->fv_votable, BATT_PROFILE_VOTER, true, target_fv);
 	}
 
 	/* Apply Stage 2 True-CV saturation (4.45V safe FV + -220mA hardware iterm) */
@@ -705,6 +777,9 @@ static void obsidian_chg_monitor_fn(struct work_struct *work)
 	mutex_lock(&ochg.lock);
 	obsidian_chg_evaluate_locked();
 	keep_running = atomic_read(&ochg.usb_present) != 0;
+	if (keep_running && ochg.chg)
+		smblib_write(ochg.chg, BARK_BITE_WDOG_PET_REG,
+			     BARK_BITE_WDOG_PET_BIT);
 	if (atomic_read(&ochg.charge_done))
 		next_ms = OBSIDIAN_MONITOR_FULL_PERIOD_MS;
 	mutex_unlock(&ochg.lock);

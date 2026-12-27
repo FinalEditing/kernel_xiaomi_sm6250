@@ -2503,14 +2503,23 @@ static bool qg_cl_ok_to_begin(void *data)
 	return false;
 }
 
-#define DEFAULT_RECHARGE_SOC 99
+#define DEFAULT_RECHARGE_SOC 98
+#define FORCE_RECHARGE_COOLDOWN_MS 120000
+#define FORCE_RECHARGE_MAX_RETRIES 2
 static int qg_charge_full_update(struct qpnp_qg *chip)
 {
+	static ktime_t last_force_recharge_time;
+	static int force_recharge_retries;
 	union power_supply_propval prop = {0, };
 	int rc, recharge_soc, health;
 
 	if (!chip->dt.hold_soc_while_full)
 		goto out;
+
+	if (!is_input_present(chip) || chip->msoc < 92) {
+		force_recharge_retries = 0;
+		last_force_recharge_time = 0;
+	}
 
 	rc = power_supply_get_property(chip->batt_psy,
 			POWER_SUPPLY_PROP_HEALTH, &prop);
@@ -2548,25 +2557,35 @@ static int qg_charge_full_update(struct qpnp_qg *chip)
 				? (chip->msoc >= 100 || (chip->msoc >= 99 && abs(chip->param.batt_ma) <= 260))
 				: (chip->msoc >= 99)) {
 				chip->charge_full = true;
+				force_recharge_retries = 0;
+				last_force_recharge_time = 0;
 				qg_dbg(chip, QG_DEBUG_STATUS, "Setting charge_full (0->1) @ msoc=%d\n",
 						chip->msoc);
 			}
 			else if (chip->msoc <= recharge_soc) {
 				bool usb_present = is_usb_present(chip);
+				ktime_t now = ktime_get_boottime();
 
 				/*
-				* force a recharge only if SOC <= recharge SOC and
-				* we have not started charging.
+				* Rate-limit and cap forced recharge attempts so aged cells
+				* that terminate at rated Vfloat below 99% msoc do not loop.
 				*/
-				if (usb_present) {
+				if (usb_present &&
+				    force_recharge_retries < FORCE_RECHARGE_MAX_RETRIES &&
+				    (last_force_recharge_time == 0 ||
+				     ktime_ms_delta(now, last_force_recharge_time) >= FORCE_RECHARGE_COOLDOWN_MS)) {
 					/* Force recharge */
 					prop.intval = 0;
 					rc = power_supply_set_property(chip->batt_psy,
 								POWER_SUPPLY_PROP_FORCE_RECHARGE, &prop);
 					if (rc < 0)
 						pr_err("Failed to force recharge rc=%d\n", rc);
-					else
-						qg_dbg(chip, QG_DEBUG_STATUS, "Forced recharge before\n");
+					else {
+						last_force_recharge_time = now;
+						force_recharge_retries++;
+						qg_dbg(chip, QG_DEBUG_STATUS, "Forced recharge before (%d/%d)\n",
+						       force_recharge_retries, FORCE_RECHARGE_MAX_RETRIES);
+					}
 				}
 			}
 		}
@@ -2595,14 +2614,24 @@ static int qg_charge_full_update(struct qpnp_qg *chip)
 		 */
 		if (input_present && chip->msoc <= recharge_soc &&
 			chip->charge_status != POWER_SUPPLY_STATUS_CHARGING) {
-			/* Force recharge */
-			prop.intval = 0;
-			rc = power_supply_set_property(chip->batt_psy,
-				POWER_SUPPLY_PROP_FORCE_RECHARGE, &prop);
-			if (rc < 0)
-				pr_err("Failed to force recharge rc=%d\n", rc);
-			else
-				qg_dbg(chip, QG_DEBUG_STATUS, "Forced recharge\n");
+			ktime_t now = ktime_get_boottime();
+
+			if (force_recharge_retries < FORCE_RECHARGE_MAX_RETRIES &&
+			    (last_force_recharge_time == 0 ||
+			     ktime_ms_delta(now, last_force_recharge_time) >= FORCE_RECHARGE_COOLDOWN_MS)) {
+				/* Force recharge */
+				prop.intval = 0;
+				rc = power_supply_set_property(chip->batt_psy,
+					POWER_SUPPLY_PROP_FORCE_RECHARGE, &prop);
+				if (rc < 0)
+					pr_err("Failed to force recharge rc=%d\n", rc);
+				else {
+					last_force_recharge_time = now;
+					force_recharge_retries++;
+					qg_dbg(chip, QG_DEBUG_STATUS, "Forced recharge (%d/%d)\n",
+					       force_recharge_retries, FORCE_RECHARGE_MAX_RETRIES);
+				}
+			}
 		}
 
 

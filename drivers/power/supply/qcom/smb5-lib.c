@@ -887,9 +887,14 @@ int smblib_get_fastcharge_mode(struct smb_charger *chg)
 
 int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 {
+	static int last_termi_ma;
+	static bool last_termi_valid;
 	union power_supply_propval pval = {0,};
 	int rc = 0;
 	int termi = -220;
+	int prev_mode = -1;
+	bool mode_changed = false;
+	bool any_changed = false;
 
 	if (!chg->bms_psy)
 		return 0;
@@ -943,17 +948,25 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 			enable = false;
 	}
 
-	pval.intval = enable;
-	rc = power_supply_set_property(chg->bms_psy,
-			POWER_SUPPLY_PROP_FASTCHARGE_MODE, &pval);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't write fastcharge mode:%d\n", rc);
-		goto set_term;
+	prev_mode = smblib_get_fastcharge_mode(chg);
+	mode_changed = (prev_mode != (enable ? 1 : 0));
+	if (mode_changed) {
+		pval.intval = enable;
+		rc = power_supply_set_property(chg->bms_psy,
+				POWER_SUPPLY_PROP_FASTCHARGE_MODE, &pval);
+		if (rc < 0) {
+			smblib_err(chg, "Couldn't write fastcharge mode:%d\n", rc);
+			goto set_term;
+		}
+		any_changed = true;
 	}
 
 	if (enable) {
 		/* ffc need clear 4.45V non_fcc_vfloat_voter first */
-		vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER, false, 0);
+		if (is_client_vote_enabled(chg->fv_votable, NON_FFC_VFLOAT_VOTER)) {
+			vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER, false, 0);
+			any_changed = true;
+		}
 		rc = power_supply_get_property(chg->bms_psy,
 				POWER_SUPPLY_PROP_FFC_CHG_TERMINATION_CURRENT, &pval);
 		if (rc < 0) {
@@ -961,31 +974,46 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 			goto set_term;
 		}
 		termi = pval.intval;
-
 	} else {
 		/* when disable fast charge mode, need set vfloat back to 4.45V */
-		vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER,
-				true, NON_FFC_VFLOAT_UV);
+		if (!is_client_vote_enabled(chg->fv_votable, NON_FFC_VFLOAT_VOTER) ||
+		    get_client_vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER) != NON_FFC_VFLOAT_UV) {
+			vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER,
+					true, NON_FFC_VFLOAT_UV);
+			any_changed = true;
+		}
 		termi = chg->chg_term_current_thresh_hi_from_dts;
 	}
 
 set_term:
 	if (obsidian_chg_is_true_charge_enabled())
 		termi = obsidian_chg_get_true_iterm_ma();
-	smb5_config_iterm(chg, termi, 0);
-
-	if (obsidian_chg_is_fast_active()) {
-		rc = vote(chg->fcc_votable, PD_VERIFED_VOTER, false, 0);
-		rc = vote(chg->fv_votable, PD_VERIFED_VOTER, false, 0);
-	} else {
-		rc = vote(chg->fcc_votable, PD_VERIFED_VOTER,
-				!enable, PD_UNVERIFED_CURRENT);
-
-		rc = vote(chg->fv_votable, PD_VERIFED_VOTER,
-				!enable, PD_UNVERIFED_VOLTAGE);
+	if (mode_changed || !last_termi_valid || abs(termi - last_termi_ma) > 15) {
+		smb5_config_iterm(chg, termi, 0);
+		last_termi_ma = termi;
+		last_termi_valid = true;
+		any_changed = true;
 	}
 
-	pr_info("fastcharge mode:%d termi:%d\n", enable, termi);
+	{
+		bool pd_unver_en = obsidian_chg_is_fast_active() ? false : !enable;
+
+		if (is_client_vote_enabled(chg->fcc_votable, PD_VERIFED_VOTER) != pd_unver_en ||
+		    (pd_unver_en && get_client_vote(chg->fcc_votable, PD_VERIFED_VOTER) != PD_UNVERIFED_CURRENT)) {
+			rc = vote(chg->fcc_votable, PD_VERIFED_VOTER,
+				  pd_unver_en, PD_UNVERIFED_CURRENT);
+			any_changed = true;
+		}
+		if (is_client_vote_enabled(chg->fv_votable, PD_VERIFED_VOTER) != pd_unver_en ||
+		    (pd_unver_en && get_client_vote(chg->fv_votable, PD_VERIFED_VOTER) != PD_UNVERIFED_VOLTAGE)) {
+			rc = vote(chg->fv_votable, PD_VERIFED_VOTER,
+				  pd_unver_en, PD_UNVERIFED_VOLTAGE);
+			any_changed = true;
+		}
+	}
+
+	if (any_changed)
+		pr_info("fastcharge mode:%d termi:%d\n", enable, termi);
 
 	return 0;
 }
@@ -2418,9 +2446,10 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 	case TERMINATE_CHARGE:
 	case INHIBIT_CHARGE:
 		if (POWER_SUPPLY_HEALTH_WARM == pval.intval
-			|| POWER_SUPPLY_HEALTH_OVERHEAT == pval.intval
-			|| batt_capa.intval <= 98)
+			|| POWER_SUPPLY_HEALTH_OVERHEAT == pval.intval)
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		else if (batt_capa.intval <= 98)
+			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		else
 			val->intval = POWER_SUPPLY_STATUS_FULL;
 		break;

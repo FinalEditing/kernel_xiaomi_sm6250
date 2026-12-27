@@ -23,9 +23,15 @@ struct smb_charger;
 /* Hard-safety thermal bounds (degC) - strictly clamped in kernel */
 #define OBSIDIAN_CHG_CRIT_TEMP_MIN_C	44
 #define OBSIDIAN_CHG_CRIT_TEMP_MAX_C	50
-#define OBSIDIAN_CHG_CRIT_TEMP_DEF_C	49	/* 48C soft step-down, 49C emergency hard cutoff */
-#define OBSIDIAN_CHG_SOFT_OFFSET_C	1	/* soft = crit_temp_c - 1C (48C @ default 49C) */
-#define OBSIDIAN_CHG_HYST_C		3	/* resume after cooling 3C below crit (46C @ 49C) */
+#define OBSIDIAN_CHG_CRIT_TEMP_DEF_C	47	/* 45C soft step-down, 47C emergency hard cutoff */
+#define OBSIDIAN_CHG_SOFT_OFFSET_C	2	/* soft = crit_temp_c - 2C (45C @ default 47C) */
+#define OBSIDIAN_CHG_HYST_C		3	/* resume after cooling 3C below crit (44C @ 47C) */
+
+/* Terminal-voltage overshoot protection bounds (mV) */
+#define OBSIDIAN_CHG_OV_BULK_EXIT_MV	4485	/* Exit Stage 1 FFC -> Stage 2 4.45V CV */
+#define OBSIDIAN_CHG_OV_CV_CLAMP_MV	4470	/* Step down FCC in Stage 2 if VBAT overshoots */
+#define OBSIDIAN_CHG_OV_HARD_CLAMP_MV	4490	/* Hard step-down in any stage */
+#define OBSIDIAN_CHG_OV_CLEAR_MV	4445	/* Clear OV clamp hysteresis */
 
 /* Cold lithium-plating protection bounds (decidegrees C) */
 #define OBSIDIAN_CHG_COLD_STOP_DC	0	/* <= 0.0C: emergency stop */
@@ -49,6 +55,7 @@ enum obsidian_chg_guard_state {
 	OBSIDIAN_GUARD_CRIT_STOP = 2,
 	OBSIDIAN_GUARD_COLD_STOP = 3,
 	OBSIDIAN_GUARD_BYPASS = 4,
+	OBSIDIAN_GUARD_OV_CLAMP = 5,
 };
 
 /* Two-stage charging state */

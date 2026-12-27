@@ -913,6 +913,19 @@ static int handle_jeita(struct step_chg_info *chip)
 					     real_type == POWER_SUPPLY_TYPE_USB_HVDCP_3))) {
 			int warm_thr = obsidian_chg_is_fast_active()
 				? obsidian_chg_get_soft_temp_dc() : BATT_WARM_THRESHOLD;
+			int bms_soc = 0, chg_done = 0;
+			bool ffc_blocked;
+
+			if (power_supply_get_property(chip->bms_psy,
+					POWER_SUPPLY_PROP_CAPACITY, &pval) == 0)
+				bms_soc = pval.intval;
+			if (chip->batt_psy &&
+			    power_supply_get_property(chip->batt_psy,
+					POWER_SUPPLY_PROP_CHARGE_DONE, &pval) == 0)
+				chg_done = !!pval.intval;
+			ffc_blocked = (bms_soc >= 90) || chg_done ||
+				      obsidian_chg_is_true_cv_stage();
+
 			rc = power_supply_get_property(chip->bms_psy,
 				POWER_SUPPLY_PROP_FASTCHARGE_MODE, &pval);
 			if (rc < 0) {
@@ -921,9 +934,10 @@ static int handle_jeita(struct step_chg_info *chip)
 			}
 			fastcharge_mode = pval.intval;
 
-			if ((temp >= warm_thr || temp <= BATT_COOL_THRESHOLD)
+			if ((temp >= warm_thr || temp <= BATT_COOL_THRESHOLD || ffc_blocked)
 						&& fastcharge_mode) {
-				pr_debug("temp:%d disable fastcharge mode\n", temp);
+				pr_debug("temp:%d soc:%d done:%d disable fastcharge mode\n",
+					 temp, bms_soc, chg_done);
 				pval.intval = false;
 				rc = power_supply_set_property(chip->usb_psy,
 						POWER_SUPPLY_PROP_FASTCHARGE_MODE, &pval);
@@ -933,7 +947,7 @@ static int handle_jeita(struct step_chg_info *chip)
 				}
 			} else if ((temp < warm_thr - chip->jeita_fv_config->param.hysteresis)
 						&& (temp > BATT_COOL_THRESHOLD + chip->jeita_fv_config->param.hysteresis)
-							&& !fastcharge_mode) {
+						&& !ffc_blocked && !fastcharge_mode) {
 				pr_debug("temp:%d enable fastcharge mode\n", temp);
 				pval.intval = true;
 				rc = power_supply_set_property(chip->usb_psy,

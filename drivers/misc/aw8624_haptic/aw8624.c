@@ -581,15 +581,40 @@ static int aw8624_ram_update(struct aw8624 *aw8624)
 }
 
 #ifdef AWINIC_RAM_UPDATE_DELAY
+static int aw8624_ram_fw_retries;
 static void aw8624_ram_work_routine(struct work_struct *work)
 {
 	struct aw8624 *aw8624 =
 	    container_of(work, struct aw8624, ram_work.work);
+	const struct firmware *cont = NULL;
+	int ret;
 
 	pr_debug("%s enter\n", __func__);
+	if (READ_ONCE(aw8624->shutting_down))
+		return;
 
+	ret = request_firmware_direct(&cont, aw8624_ram_name, aw8624->dev);
+	if (!ret && cont) {
+		aw8624_ram_fw_retries = 0;
+		mutex_lock(&aw8624->firmware_lock);
+		if (aw8624->shutting_down) {
+			mutex_unlock(&aw8624->firmware_lock);
+			release_firmware(cont);
+			return;
+		}
+		aw8624->firmware_pending++;
+		mutex_unlock(&aw8624->firmware_lock);
+		aw8624_ram_loaded(cont, aw8624);
+		return;
+	}
+
+	if (aw8624_ram_fw_retries < 30) {
+		aw8624_ram_fw_retries++;
+		queue_delayed_work(aw8624->work_queue, &aw8624->ram_work,
+				   msecs_to_jiffies(2000));
+		return;
+	}
 	aw8624_ram_update(aw8624);
-
 }
 #endif
 
@@ -597,6 +622,7 @@ static int aw8624_ram_init(struct aw8624 *aw8624)
 {
 #ifdef AWINIC_RAM_UPDATE_DELAY
 	int ram_timer_val = 5000;
+	aw8624_ram_fw_retries = 0;
 	INIT_DELAYED_WORK(&aw8624->ram_work, aw8624_ram_work_routine);
 	//schedule_delayed_work(&aw8624->ram_work,
 	//msecs_to_jiffies(ram_timer_val));

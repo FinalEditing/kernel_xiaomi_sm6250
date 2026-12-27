@@ -1137,27 +1137,43 @@ unsigned char *Challenge, unsigned char *Secret_Seeds, unsigned char *S_Secret)
 
 
 // retry interface start //
+static bool ds28e16_romid_ok;
+static bool ds28e16_romid_fail_cached;
+static unsigned long ds28e16_romid_fail_jiffies;
+
+static void ds28e16_clear_romid_fail_cache(void)
+{
+	onewire_bus_lock();
+	ds28e16_romid_fail_cached = false;
+	onewire_bus_unlock();
+}
+
 static int ds28el16_Read_RomID_retry(unsigned char *RomID)
 {
 	int i;
-	static bool read_romid_ok = false;
 
 	ds_info("read rom id communication start ...\n");
-	if (read_romid_ok) {
+	if (ds28e16_romid_ok) {
 		if (RomID != mi_romid)
 			memcpy(RomID, mi_romid, 8);
 		ds_log("read ROM ID succeeded from cache\n");
 		return DS_TRUE;
-	} else {
-		for (i = 0; i < GET_ROM_ID_RETRY; i++) {
-			DS28E16_cmd_romid_pre();
-			if (Read_RomID(RomID) == DS_TRUE) {
-				ds_log("ds28el16_Read_RomID_retry success %d\n", i);
-				read_romid_ok = true;
-				return DS_TRUE;
-			}
+	}
+	if (ds28e16_romid_fail_cached &&
+	    time_before(jiffies, ds28e16_romid_fail_jiffies + msecs_to_jiffies(60000))) {
+		return DS_FALSE;
+	}
+	for (i = 0; i < GET_ROM_ID_RETRY; i++) {
+		DS28E16_cmd_romid_pre();
+		if (Read_RomID(RomID) == DS_TRUE) {
+			ds_log("ds28el16_Read_RomID_retry success %d\n", i);
+			ds28e16_romid_ok = true;
+			ds28e16_romid_fail_cached = false;
+			return DS_TRUE;
 		}
 	}
+	ds28e16_romid_fail_cached = true;
+	ds28e16_romid_fail_jiffies = jiffies;
 	ds_log("ds28el16_Read_RomID_retry fail\n");
 
 	return DS_FALSE;
@@ -1311,6 +1327,12 @@ static int verify_get_property(struct power_supply *psy, enum power_supply_prope
 		break;
 	case POWER_SUPPLY_PROP_PAGENUMBER:
 		val->intval = pagenumber;
+		break;
+	case POWER_SUPPLY_PROP_AUTH_ANON:
+		val->intval = auth_ANON;
+		break;
+	case POWER_SUPPLY_PROP_AUTH_BDCONST:
+		val->intval = auth_BDCONST;
 		break;
 	case POWER_SUPPLY_PROP_ROMID:
 		ret = ds28el16_Read_RomID_retry(mi_romid);
@@ -1876,6 +1898,7 @@ static void authentic_work(struct work_struct *work)
 	if (rc < 0 || pval.intval != true) {
 		retry_authentic++;
 		if (retry_authentic < AUTHENTIC_COUNT_MAX) {
+			ds28e16_clear_romid_fail_cache();
 			ds_log("battery authentic work begin to restart.\n");
 			schedule_delayed_work(&ds28e16_data->authentic_work,
 				msecs_to_jiffies(authentic_period_ms));

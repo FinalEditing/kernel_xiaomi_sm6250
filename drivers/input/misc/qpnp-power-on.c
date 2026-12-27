@@ -223,6 +223,11 @@ struct qpnp_pon {
 	int			num_pon_reg;
 	int			pon_trigger_reason;
 	int			pon_power_off_reason;
+	u8			pon_reason_raw;
+	u16			poff_reason_raw;
+	const char		*last_pon_reason_str;
+	const char		*last_poff_reason_str;
+	const char		*last_boot_type_str;
 	u32			dbc_time_us;
 	u32			uvlo;
 	int			warm_reset_poff_type;
@@ -540,6 +545,38 @@ static ssize_t debounce_us_store(struct device *dev,
 	return size;
 }
 static DEVICE_ATTR_RW(debounce_us);
+
+static ssize_t pon_reason_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct qpnp_pon *pon = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "0x%02x: %s\n",
+			 pon->pon_reason_raw,
+			 pon->last_pon_reason_str ? pon->last_pon_reason_str : "Unknown");
+}
+static DEVICE_ATTR_RO(pon_reason);
+
+static ssize_t poff_reason_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct qpnp_pon *pon = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "0x%04x: %s\n",
+			 pon->poff_reason_raw,
+			 pon->last_poff_reason_str ? pon->last_poff_reason_str : "Unknown");
+}
+static DEVICE_ATTR_RO(poff_reason);
+
+static ssize_t boot_type_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct qpnp_pon *pon = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%s\n",
+			 pon->last_boot_type_str ? pon->last_boot_type_str : "unknown");
+}
+static DEVICE_ATTR_RO(boot_type);
 
 static struct qpnp_pon_config *
 qpnp_get_cfg(struct qpnp_pon *pon, u32 pon_type)
@@ -2199,16 +2236,20 @@ static int qpnp_pon_read_hardware_info(struct qpnp_pon *pon, bool sys_reset)
 	index = ffs(pon_sts) - 1;
 	cold_boot = sys_reset_dev ? !_qpnp_pon_is_warm_reset(sys_reset_dev)
 				  : !_qpnp_pon_is_warm_reset(pon);
+	pon->pon_reason_raw = pon_sts;
+	pon->last_boot_type_str = cold_boot ? "cold" : "warm";
 	if (index >= ARRAY_SIZE(qpnp_pon_reason) || index < 0) {
-		dev_info(dev, "PMIC@SID%d Power-on reason: Unknown and '%s' boot\n",
-			 to_spmi_device(dev->parent)->usid,
-			 cold_boot ? "cold" : "warm");
+		pon->last_pon_reason_str = "Unknown";
+		dev_notice(dev, "PMIC@SID%d Power-on reason: Unknown (0x%02x) and '%s' boot\n",
+			   to_spmi_device(dev->parent)->usid,
+			   pon_sts, pon->last_boot_type_str);
 	} else {
 		pon->pon_trigger_reason = index;
-		dev_info(dev, "PMIC@SID%d Power-on reason: %s and '%s' boot\n",
-			 to_spmi_device(dev->parent)->usid,
-			 qpnp_pon_reason[index],
-			 cold_boot ? "cold" : "warm");
+		pon->last_pon_reason_str = qpnp_pon_reason[index];
+		dev_notice(dev, "PMIC@SID%d Power-on reason: %s (0x%02x) and '%s' boot\n",
+			   to_spmi_device(dev->parent)->usid,
+			   qpnp_pon_reason[index], pon_sts,
+			   pon->last_boot_type_str);
 	}
 
 	/* POFF reason */
@@ -2228,14 +2269,17 @@ static int qpnp_pon_read_hardware_info(struct qpnp_pon *pon, bool sys_reset)
 		poff_sts = buf[0] | (buf[1] << 8);
 	}
 	index = ffs(poff_sts) - 1 + reason_index_offset;
+	pon->poff_reason_raw = poff_sts;
 	if (index >= ARRAY_SIZE(qpnp_poff_reason) || index < 0) {
-		dev_info(dev, "PMIC@SID%d: Unknown power-off reason\n",
-			 to_spmi_device(dev->parent)->usid);
+		pon->last_poff_reason_str = "Unknown";
+		dev_notice(dev, "PMIC@SID%d: Unknown power-off reason (0x%04x)\n",
+			   to_spmi_device(dev->parent)->usid, poff_sts);
 	} else {
 		pon->pon_power_off_reason = index;
-		dev_info(dev, "PMIC@SID%d: Power-off reason: %s\n",
-			 to_spmi_device(dev->parent)->usid,
-			 qpnp_poff_reason[index]);
+		pon->last_poff_reason_str = qpnp_poff_reason[index];
+		dev_notice(dev, "PMIC@SID%d: Power-off reason: %s (0x%04x)\n",
+			   to_spmi_device(dev->parent)->usid,
+			   qpnp_poff_reason[index], poff_sts);
 	}
 
 	if ((pon->pon_trigger_reason == PON_SMPL ||
@@ -2456,6 +2500,12 @@ static int qpnp_pon_probe(struct platform_device *pdev)
 			rc);
 		return rc;
 	}
+	if (device_create_file(dev, &dev_attr_pon_reason))
+		dev_warn(dev, "sysfs pon_reason creation failed\n");
+	if (device_create_file(dev, &dev_attr_poff_reason))
+		dev_warn(dev, "sysfs poff_reason creation failed\n");
+	if (device_create_file(dev, &dev_attr_boot_type))
+		dev_warn(dev, "sysfs boot_type creation failed\n");
 
 	if (sys_reset)
 		sys_reset_dev = pon;
@@ -2471,6 +2521,9 @@ static int qpnp_pon_remove(struct platform_device *pdev)
 	unsigned long flags;
 
 	device_remove_file(&pdev->dev, &dev_attr_debounce_us);
+	device_remove_file(&pdev->dev, &dev_attr_pon_reason);
+	device_remove_file(&pdev->dev, &dev_attr_poff_reason);
+	device_remove_file(&pdev->dev, &dev_attr_boot_type);
 
 	cancel_delayed_work_sync(&pon->bark_work);
 
