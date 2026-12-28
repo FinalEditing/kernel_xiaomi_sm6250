@@ -159,7 +159,7 @@ rm -rf AnyKernel
 # derive KSU_VERSION from `git rev-list --count HEAD`.
 # ---------------------------------------------------------------------------
 KSU_REPO="${KSU_REPO:-https://github.com/FinalEditing/KazeSU.git}"
-KSU_REF="${KSU_REF:-214c6b8c9c74d0da8dd76348e9d518773abbd285}"
+KSU_REF="${KSU_REF:-a45d2d5c1da1f8b13c08ea42edc101ced8afa6f4}"
 if [ ! -e KernelSU/.git ]; then
     rm -rf KernelSU
     git clone --filter=blob:none "$KSU_REPO" KernelSU || { echo " Failed to clone $KSU_REPO"; exit 1; }
@@ -213,8 +213,8 @@ make -j$(( $(nproc --all) + 2 )) O=out \
                       READELF="${TOOLCHAIN_BIN}/llvm-readelf" \
                       STRIP="${TOOLCHAIN_BIN}/llvm-strip" \
                       OBJSIZE="${TOOLCHAIN_BIN}/llvm-size" \
-                      KSU_EXPECTED_SIZE="${KSU_EXPECTED_SIZE:-0x340}" \
-                      KSU_EXPECTED_HASH="${KSU_EXPECTED_HASH:-6f0a0236056e0a5e54bda86bf6912566f6e6e9f4502f5ece6b7028343b6133a7}" \
+                      KSU_EXPECTED_SIZE="${KSU_EXPECTED_SIZE:-0x352}" \
+                      KSU_EXPECTED_HASH="${KSU_EXPECTED_HASH:-10462febede773ec6bfabf1ab9b08d1b0bd078e8333f961f9a098993d0d31502}" \
                       CONFIG_NO_ERROR_ON_MISMATCH=y
 rc=$?
 if command -v ccache >/dev/null 2>&1; then ccache -s 2>/dev/null | head -15; fi

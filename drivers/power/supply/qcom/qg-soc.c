@@ -55,7 +55,7 @@ module_param_named(
 );
 
 /* FVSS scaling only based on VBAT */
-static int qg_fvss_vbat_scaling = 1;
+static int qg_fvss_vbat_scaling = 0;
 module_param_named(
 	fvss_vbat_scaling, qg_fvss_vbat_scaling, int, 0600
 );

@@ -47,7 +47,9 @@ permissions:
 
 env:
   NEUTRON_TAG: ${{ github.event.inputs.neutron_tag || '06092026' }}
-  KSU_REF: 214c6b8c9c74d0da8dd76348e9d518773abbd285
+  KSU_REF: a45d2d5c1da1f8b13c08ea42edc101ced8afa6f4
+  KSU_EXPECTED_SIZE: "0x352"
+  KSU_EXPECTED_HASH: "10462febede773ec6bfabf1ab9b08d1b0bd078e8333f961f9a098993d0d31502"
   NEUTRON_DIR: /home/runner/neutron-clang
   CCACHE_MAXSIZE: 4G
   CCACHE_COMPRESSLEVEL: 1
@@ -56,7 +58,7 @@ env:
 
 jobs:
   build:
-    name: Build Obsidian (miatoll, arm64, OriginSU)
+    name: Build Obsidian (miatoll, arm64, KazeSU)
     runs-on: ubuntu-24.04
     # LTO + Polly on a 4 vCPU runner is slow; 6h is the GitHub maximum
     timeout-minutes: 360
@@ -195,7 +197,7 @@ jobs:
             ccache-${{ runner.os }}-${{ env.NEUTRON_TAG }}-${{ hashFiles('arch/arm64/configs/vendor/xiaomi/miatoll_defconfig', 'build.sh', 'Makefile') }}-
             ccache-${{ runner.os }}-${{ env.NEUTRON_TAG }}-
 
-      - name: Set up OriginSU
+      - name: Set up KazeSU
         run: |
           set -euo pipefail
           # drivers/kernelsu is a symlink to ../KernelSU/kernel, so the driver
@@ -270,8 +272,8 @@ jobs:
             fi
           done
 
-          # BakaSU's SUSFS menu has neither option; assert they stay absent.
-          for sym in CONFIG_KSU_SUSFS_TRY_UMOUNT CONFIG_KSU_SUSFS_SUS_MEMFD; do
+          # Keep incompatible options off (MEMCG disabled on miatoll).
+          for sym in CONFIG_KSU_SUSFS_TRY_UMOUNT CONFIG_KSU_SUSFS_SUS_MEMFD CONFIG_MEMCG; do
             if grep -qx "$sym=y" out/.config; then
               echo "::error::$sym must stay off"
               fail=1
@@ -323,6 +325,7 @@ jobs:
                      CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
                      CONFIG_SCHED_TUNE CONFIG_DEFAULT_USE_ENERGY_AWARE \
                      CONFIG_OBSIDIAN_WAKELOCK_BLOCKER CONFIG_OBSIDIAN_WAKEUP_REASON \
+                     CONFIG_OBSIDIAN_AI_ENGINE CONFIG_FAKE_UNAME_5_15 \
                      CONFIG_KSU_DISABLE_SAFEMODE \
                      CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE \
                      CONFIG_PID_NS CONFIG_IPC_NS CONFIG_NET_NS CONFIG_USER_NS \
@@ -387,7 +390,9 @@ jobs:
             echo "  grepping $img ($(stat -c%s "$img") bytes)"
             for str in susfs_init susfs_open_redirect susfs_add_sus_path \
                        susfs_spoof_uname ksu_handle_execveat \
-                       kpm_runtime_dispatch selinux_ksu_sanitize_stock_types; do
+                       kpm_runtime_dispatch selinux_ksu_sanitize_stock_types \
+                       "OV CP latch set" "OV hard clamp stepped up" \
+                       fvss_vbat_scaling poff_reason; do
               if grep -qa -- "$str" "$img"; then
                 echo "  ok   image contains '$str'"
               else
@@ -433,7 +438,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Obsidian-OriginSU-miatoll
+          name: Obsidian-KazeSU-miatoll
           path: AnyKernel/Obsidian-*.zip
           compression-level: 0
           if-no-files-found: error
