@@ -2325,6 +2325,8 @@ static int qg_psy_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_BATT_FULL_CURRENT:
 		if (chip->fastcharge_mode_enabled)
 			pval->intval = qg_get_ffc_iterm_for_qg(chip);
+		else if (obsidian_chg_is_true_charge_enabled())
+			pval->intval = obsidian_chg_get_true_qg_iterm_ua();
 		else
 			pval->intval = chip->dt.iterm_ma * 1000;
 		break;
@@ -2506,12 +2508,15 @@ static bool qg_cl_ok_to_begin(void *data)
 #define DEFAULT_RECHARGE_SOC 98
 #define FORCE_RECHARGE_COOLDOWN_MS 120000
 #define FORCE_RECHARGE_MAX_RETRIES 2
+#define FORCE_RECHARGE_AGED_MAX_RETRIES 4
 static int qg_charge_full_update(struct qpnp_qg *chip)
 {
 	static ktime_t last_force_recharge_time;
 	static int force_recharge_retries;
 	union power_supply_propval prop = {0, };
 	int rc, recharge_soc, health;
+	int max_retries = obsidian_chg_is_cell_aged()
+		? FORCE_RECHARGE_AGED_MAX_RETRIES : FORCE_RECHARGE_MAX_RETRIES;
 
 	if (!chip->dt.hold_soc_while_full)
 		goto out;
@@ -2571,7 +2576,7 @@ static int qg_charge_full_update(struct qpnp_qg *chip)
 				* that terminate at rated Vfloat below 99% msoc do not loop.
 				*/
 				if (usb_present &&
-				    force_recharge_retries < FORCE_RECHARGE_MAX_RETRIES &&
+				    force_recharge_retries < max_retries &&
 				    (last_force_recharge_time == 0 ||
 				     ktime_ms_delta(now, last_force_recharge_time) >= FORCE_RECHARGE_COOLDOWN_MS)) {
 					/* Force recharge */
@@ -2584,7 +2589,7 @@ static int qg_charge_full_update(struct qpnp_qg *chip)
 						last_force_recharge_time = now;
 						force_recharge_retries++;
 						qg_dbg(chip, QG_DEBUG_STATUS, "Forced recharge before (%d/%d)\n",
-						       force_recharge_retries, FORCE_RECHARGE_MAX_RETRIES);
+						       force_recharge_retries, max_retries);
 					}
 				}
 			}
@@ -2616,7 +2621,7 @@ static int qg_charge_full_update(struct qpnp_qg *chip)
 			chip->charge_status != POWER_SUPPLY_STATUS_CHARGING) {
 			ktime_t now = ktime_get_boottime();
 
-			if (force_recharge_retries < FORCE_RECHARGE_MAX_RETRIES &&
+			if (force_recharge_retries < max_retries &&
 			    (last_force_recharge_time == 0 ||
 			     ktime_ms_delta(now, last_force_recharge_time) >= FORCE_RECHARGE_COOLDOWN_MS)) {
 				/* Force recharge */
@@ -2629,7 +2634,7 @@ static int qg_charge_full_update(struct qpnp_qg *chip)
 					last_force_recharge_time = now;
 					force_recharge_retries++;
 					qg_dbg(chip, QG_DEBUG_STATUS, "Forced recharge (%d/%d)\n",
-					       force_recharge_retries, FORCE_RECHARGE_MAX_RETRIES);
+					       force_recharge_retries, max_retries);
 				}
 			}
 		}

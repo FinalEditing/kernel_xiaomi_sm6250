@@ -864,6 +864,21 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 			return -ENOTSUPP;
 
 		/*
+		 * PD 5V spike guard: when aged_cell, OV_CLAMP, or VBUS surge
+		 * guard is active, stay on Fixed 5V / 2A instead of 9V PD.
+		 */
+		if (obsidian_chg_should_force_5v_pd()) {
+			if (pd->requested_voltage > OBSIDIAN_CHG_SAFE_PD_MAX_UV) {
+				usbpd_dbg(&pd->dev,
+					"PD 5V spike guard: rejecting %duV fixed PDO\n",
+					pd->requested_voltage);
+				return -ENOTSUPP;
+			}
+			if (curr > OBSIDIAN_CHG_SAFE_PD_MAX_MA)
+				curr = OBSIDIAN_CHG_SAFE_PD_MAX_MA;
+		}
+
+		/*
 		 * set maxium allowed current for fixed pdo to 2A if request
 		 * voltage is 9V, as we should limit charger to 18W for more safety
 		 * both for charger and our device(such as charge ic inductor).
@@ -901,12 +916,27 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 
 		curr = ua / 1000;
 
-		/* if limit_pd_vbus is enabled, pd request uv will less than pd vbus max */
-		if (pd->limit_pd_vbus && uv > pd->pd_vbus_max_limit && !pd->verifed) {
+		/*
+		 * PD 5V spike guard for PPS/APDO: force <= 5.0V / 2.0A when
+		 * aged_cell, OV_CLAMP, or VBUS surge guard is active (even on
+		 * verified PD chargers). Otherwise enforce universal 10.5V cap.
+		 */
+		if (obsidian_chg_should_force_5v_pd()) {
+			if (PD_APDO_MIN_VOLT(pdo) * 100000 > OBSIDIAN_CHG_SAFE_PD_MAX_UV)
+				return -ENOTSUPP;
+			if (uv > OBSIDIAN_CHG_SAFE_PD_MAX_UV)
+				uv = OBSIDIAN_CHG_SAFE_PD_MAX_UV;
+			if (ua > OBSIDIAN_CHG_SAFE_PD_MAX_MA * 1000) {
+				ua = OBSIDIAN_CHG_SAFE_PD_MAX_MA * 1000;
+				curr = ua / 1000;
+			}
+		} else if (uv > OBSIDIAN_CHG_ABS_PD_MAX_UV) {
+			uv = OBSIDIAN_CHG_ABS_PD_MAX_UV;
+		} else if (pd->limit_pd_vbus && uv > pd->pd_vbus_max_limit && !pd->verifed) {
 			if (obsidian_chg_unlock_pd_limits()) {
-				/* Keep strict 11V input ceiling to protect SMB1398 */
-				if (uv > 11000000)
-					uv = 11000000;
+				/* Keep strict 10.5V input ceiling to protect PM6150/SMB1398 */
+				if (uv > OBSIDIAN_CHG_ABS_PD_MAX_UV)
+					uv = OBSIDIAN_CHG_ABS_PD_MAX_UV;
 			} else {
 				uv = pd->pd_vbus_max_limit;
 			}
@@ -975,7 +1005,7 @@ static int pd_eval_src_caps(struct usbpd *pd)
 		}
 	}
 
-	val.intval = pps_found ?
+	val.intval = (pps_found && !obsidian_chg_should_force_5v_pd()) ?
 			POWER_SUPPLY_PD_PPS_ACTIVE :
 			POWER_SUPPLY_PD_ACTIVE;
 	power_supply_set_property(pd->usb_psy,
