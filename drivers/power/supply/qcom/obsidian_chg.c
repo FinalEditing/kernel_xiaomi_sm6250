@@ -74,6 +74,8 @@ struct obsidian_chg_state {
 	atomic_t bms_soh_pct;		/* BMS SOH (1..100), -1 unknown */
 	atomic_t aged_cell;		/* 0/1: high-ESR or low-SOH adaptation active */
 	atomic_t ov_fcc_ma;		/* Active adaptive OV/CV FCC cap (mA), 0 inactive */
+	atomic_t vbus_ov;		/* 0/1: VBUS adapter surge guard active */
+	atomic_t vbus_susp;		/* 0/1: USBIN suspended due to severe VBUS surge */
 
 	/* Cached board ceiling from DTS before any runtime overrides */
 	int board_max_fcc_ua;
@@ -85,6 +87,9 @@ struct obsidian_chg_state {
 	bool ov_latched;
 	bool ov_cp_latched;
 	bool ov_hard_latched;
+	bool vbus_ov_latched;
+	bool vbus_susp_latched;
+	unsigned long vbus_hold_until;
 	int ov_step_idx;
 	unsigned long ov_step_until;
 	unsigned long ov_hold_until;
@@ -109,6 +114,8 @@ static struct obsidian_chg_state ochg = {
 	.bms_soh_pct = ATOMIC_INIT(-1),
 	.aged_cell = ATOMIC_INIT(0),
 	.ov_fcc_ma = ATOMIC_INIT(0),
+	.vbus_ov = ATOMIC_INIT(0),
+	.vbus_susp = ATOMIC_INIT(0),
 };
 
 /* ---------- Lockless Query API ---------- */
@@ -158,6 +165,23 @@ bool obsidian_chg_is_ov_clamp_active(void)
 }
 EXPORT_SYMBOL(obsidian_chg_is_ov_clamp_active);
 
+bool obsidian_chg_is_vbus_ov_active(void)
+{
+	return atomic_read(&ochg.vbus_ov) != 0 ||
+	       atomic_read(&ochg.vbus_susp) != 0;
+}
+EXPORT_SYMBOL(obsidian_chg_is_vbus_ov_active);
+
+bool obsidian_chg_should_force_5v_pd(void)
+{
+	return atomic_read(&ochg.aged_cell) != 0 ||
+	       atomic_read(&ochg.ov_fcc_ma) > 0 ||
+	       atomic_read(&ochg.guard_state) == OBSIDIAN_GUARD_OV_CLAMP ||
+	       atomic_read(&ochg.vbus_ov) != 0 ||
+	       atomic_read(&ochg.vbus_susp) != 0;
+}
+EXPORT_SYMBOL(obsidian_chg_should_force_5v_pd);
+
 int obsidian_chg_get_rbat_mohm(void)
 {
 	return atomic_read(&ochg.bms_rbat_mohm);
@@ -187,7 +211,8 @@ EXPORT_SYMBOL(obsidian_chg_is_usb_fast_charge);
 bool obsidian_chg_unlock_pd_limits(void)
 {
 	return atomic_read(&ochg.mode) >= OBSIDIAN_CHG_MODE_FAST &&
-	       atomic_read(&ochg.guard_state) == OBSIDIAN_GUARD_OK;
+	       atomic_read(&ochg.guard_state) == OBSIDIAN_GUARD_OK &&
+	       !obsidian_chg_should_force_5v_pd();
 }
 EXPORT_SYMBOL(obsidian_chg_unlock_pd_limits);
 
@@ -451,6 +476,7 @@ static void obsidian_clear_custom_votes(struct smb_charger *chg)
 	obsidian_unvote_if_enabled(chg->fcc_votable, OBSIDIAN_CRIT_VOTER);
 	obsidian_unvote_if_enabled(chg->fcc_votable, OBSIDIAN_CUSTOM_FCC_VOTER);
 	obsidian_unvote_if_enabled(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER);
+	obsidian_unvote_if_enabled(chg->usb_icl_votable, OBSIDIAN_CRIT_VOTER);
 	obsidian_unvote_if_enabled(chg->chg_disable_votable, OBSIDIAN_CRIT_VOTER);
 	if (!chg->cp_disable_votable)
 		chg->cp_disable_votable = find_votable("CP_DISABLE");
@@ -560,6 +586,7 @@ static void obsidian_chg_evaluate_locked(void)
 	int soft_dc = (atomic_read(&ochg.crit_temp_c) - OBSIDIAN_CHG_SOFT_OFFSET_C) * 10;
 	int resume_dc = (atomic_read(&ochg.crit_temp_c) - OBSIDIAN_CHG_HYST_C) * 10;
 	int batt_temp = 250, batt_mv = 4000, batt_soc = 50, raw_soc = 50;
+	int vbus_mv = 0;
 	int rbat_mohm = -1, soh_pct = -1, ocv_mv = 0;
 	int usb_pres = 0, guard = OBSIDIAN_GUARD_OK, stage = OBSIDIAN_STAGE_IDLE;
 	int board_fcc_ua, board_fv_uv;
@@ -582,11 +609,16 @@ static void obsidian_chg_evaluate_locked(void)
 		ochg.ov_latched = false;
 		ochg.ov_cp_latched = false;
 		ochg.ov_hard_latched = false;
+		ochg.vbus_ov_latched = false;
+		ochg.vbus_susp_latched = false;
+		ochg.vbus_hold_until = 0;
 		ochg.ov_step_idx = 0;
 		ochg.ov_step_until = 0;
 		ochg.ov_hold_until = 0;
 		ochg.true_cv_applied = false;
 		atomic_set(&ochg.ov_fcc_ma, 0);
+		atomic_set(&ochg.vbus_ov, 0);
+		atomic_set(&ochg.vbus_susp, 0);
 		atomic_set(&ochg.charge_done, 0);
 		atomic_set(&ochg.guard_state, OBSIDIAN_GUARD_OK);
 		atomic_set(&ochg.stage, OBSIDIAN_STAGE_IDLE);
@@ -595,6 +627,8 @@ static void obsidian_chg_evaluate_locked(void)
 		return;
 	}
 
+	if (smblib_get_prop_usb_voltage_now(chg, &pval) == 0)
+		vbus_mv = pval.intval / 1000;
 	if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_TEMP, &pval) == 0)
 		batt_temp = pval.intval;
 	if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval) == 0)
@@ -610,6 +644,95 @@ static void obsidian_chg_evaluate_locked(void)
 
 	board_fcc_ua = obsidian_get_board_max_fcc_ua(chg);
 	board_fv_uv = obsidian_get_board_max_fv_uv(chg);
+
+	/* 0. VBUS Adapter Surge / OVLO-Mitigation Guard (all cells & modes) */
+	{
+		static unsigned long vbus_last_log_jiffies;
+		bool prev_vbus_ov = ochg.vbus_ov_latched;
+		bool prev_vbus_susp = ochg.vbus_susp_latched;
+
+		if (vbus_mv >= OBSIDIAN_CHG_VBUS_SUSP_MV) {
+			ochg.vbus_ov_latched = true;
+			ochg.vbus_susp_latched = true;
+			ochg.vbus_hold_until = jiffies +
+				msecs_to_jiffies(OBSIDIAN_CHG_VBUS_HOLD_MS);
+		} else if (vbus_mv >= OBSIDIAN_CHG_VBUS_HARD_OV_MV) {
+			ochg.vbus_ov_latched = true;
+			ochg.vbus_hold_until = jiffies +
+				msecs_to_jiffies(OBSIDIAN_CHG_VBUS_HOLD_MS);
+		} else if ((ochg.vbus_ov_latched || ochg.vbus_susp_latched) &&
+			   vbus_mv <= OBSIDIAN_CHG_VBUS_CLEAR_MV &&
+			   time_after_eq(jiffies, ochg.vbus_hold_until)) {
+			ochg.vbus_ov_latched = false;
+			ochg.vbus_susp_latched = false;
+		}
+
+		atomic_set(&ochg.vbus_ov, ochg.vbus_ov_latched ? 1 : 0);
+		atomic_set(&ochg.vbus_susp, ochg.vbus_susp_latched ? 1 : 0);
+
+		if (ochg.vbus_susp_latched) {
+			if (!prev_vbus_susp)
+				pr_warn("VBUS surge suspend: vbus=%dmV (isolating USBIN before OVLO)\n",
+					vbus_mv);
+			obsidian_vote_if_changed(chg->chg_disable_votable,
+						 OBSIDIAN_CRIT_VOTER, 0);
+			obsidian_vote_if_changed(chg->cp_disable_votable,
+						 OBSIDIAN_CRIT_VOTER, 0);
+			obsidian_vote_if_changed(chg->usb_icl_votable,
+						 OBSIDIAN_CRIT_VOTER, 0);
+			atomic_set(&ochg.guard_state, OBSIDIAN_GUARD_OV_CLAMP);
+			atomic_set(&ochg.stage, OBSIDIAN_STAGE_IDLE);
+			return;
+		}
+
+		if (ochg.vbus_ov_latched) {
+			if (!prev_vbus_ov ||
+			    time_after(jiffies, vbus_last_log_jiffies + msecs_to_jiffies(30000))) {
+				pr_warn("VBUS surge guard active: vbus=%dmV (clamping FCC/ICL to 500mA)\n",
+					vbus_mv);
+				vbus_last_log_jiffies = jiffies;
+			}
+			if (chg->support_ffc && smblib_get_fastcharge_mode(chg) == 1)
+				smblib_set_fastcharge_mode(chg, false);
+			obsidian_vote_if_changed(chg->cp_disable_votable,
+						 OBSIDIAN_CRIT_VOTER, 0);
+			obsidian_vote_if_changed(chg->fcc_votable,
+						 OBSIDIAN_CRIT_VOTER, 500000);
+			obsidian_vote_if_changed(chg->usb_icl_votable,
+						 OBSIDIAN_CRIT_VOTER, 500000);
+			obsidian_vote_if_changed(chg->fv_votable,
+						 OBSIDIAN_TRUE_CV_VOTER,
+						 OBSIDIAN_CHG_TRUE_CV_FV_UV);
+			atomic_set(&ochg.guard_state, OBSIDIAN_GUARD_OV_CLAMP);
+			atomic_set(&ochg.stage, OBSIDIAN_STAGE_TRUE_CV);
+			return;
+		}
+
+		if (prev_vbus_ov || prev_vbus_susp)
+			pr_info("VBUS surge guard cleared: vbus=%dmV\n", vbus_mv);
+
+		/*
+		 * Cap USB_ICL when aged_cell/OV_CLAMP triggers 5V PD protection so
+		 * PD/QC sources never pull >2.0A (or >1.8A if VBUS >5.8V).
+		 */
+		if (aged_cell || ochg.ov_latched) {
+			int safe_icl_ua = (vbus_mv >= OBSIDIAN_CHG_VBUS_SOFT_OV_MV)
+				? 1800000 : (OBSIDIAN_CHG_SAFE_PD_MAX_MA * 1000);
+
+			obsidian_vote_if_changed(chg->usb_icl_votable,
+						 OBSIDIAN_CRIT_VOTER, safe_icl_ua);
+			if (vbus_mv >= OBSIDIAN_CHG_VBUS_SOFT_OV_MV &&
+			    time_after(jiffies, vbus_last_log_jiffies + msecs_to_jiffies(60000))) {
+				pr_info("PD 5V spike guard active: vbus=%dmV icl=%dmA aged=%d ov=%d\n",
+					vbus_mv, safe_icl_ua / 1000, aged_cell ? 1 : 0,
+					ochg.ov_latched ? 1 : 0);
+				vbus_last_log_jiffies = jiffies;
+			}
+		} else {
+			obsidian_unvote_if_enabled(chg->usb_icl_votable,
+						   OBSIDIAN_CRIT_VOTER);
+		}
+	}
 
 	/* 1. BYPASS_VOTER always takes highest priority */
 	if (chg->chg_disable_votable &&
@@ -1333,7 +1456,10 @@ static ssize_t status_show(struct kobject *kobj,
 		"bms_res_uohm=%d\n"
 		"ocv_mv=%d\n"
 		"aged_cell=%d\n"
-		"ov_fcc_ma=%d\n",
+		"ov_fcc_ma=%d\n"
+		"pd_5v_guard=%d\n"
+		"vbus_ov=%d\n"
+		"vbus_susp=%d\n",
 		atomic_read(&ochg.mode),
 		atomic_read(&ochg.true_charge),
 		atomic_read(&ochg.usb_fast_charge),
@@ -1369,7 +1495,10 @@ static ssize_t status_show(struct kobject *kobj,
 		(rbat_mohm > 0) ? (rbat_mohm * 1000) : -1,
 		ocv_mv,
 		aged_val,
-		atomic_read(&ochg.ov_fcc_ma));
+		atomic_read(&ochg.ov_fcc_ma),
+		obsidian_chg_should_force_5v_pd() ? 1 : 0,
+		atomic_read(&ochg.vbus_ov),
+		atomic_read(&ochg.vbus_susp));
 }
 
 static struct kobj_attribute fast_charge_mode_attr =

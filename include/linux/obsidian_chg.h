@@ -47,6 +47,16 @@ struct smb_charger;
 #define OBSIDIAN_CHG_AGED_FFC_MAX_SOC	75	/* Earlier CV/CP/FFC cutoff SOC on aged cells */
 #define OBSIDIAN_CHG_AGED_FFC_MAX_MV	4380	/* Earlier Stage 2 True-CV entry on aged cells */
 
+/* USB-PD / VBUS spike & OVLO-mitigation bounds */
+#define OBSIDIAN_CHG_SAFE_PD_MAX_UV	5000000	/* Force 5V PD when aged_cell or OV clamp active */
+#define OBSIDIAN_CHG_ABS_PD_MAX_UV	10500000/* Universal ceiling protecting PM6150/SMB1398 */
+#define OBSIDIAN_CHG_SAFE_PD_MAX_MA	2000	/* 5V/2A (10W) safe PD cap on aged cells */
+#define OBSIDIAN_CHG_VBUS_SOFT_OV_MV	5800	/* Warn/cap ICL if >5.8V while 5V guard active */
+#define OBSIDIAN_CHG_VBUS_HARD_OV_MV	10200	/* Universal adapter surge throttle (500mA) */
+#define OBSIDIAN_CHG_VBUS_SUSP_MV	11200	/* Isolate USBIN before PM6150 OVLO */
+#define OBSIDIAN_CHG_VBUS_CLEAR_MV	9500	/* Hysteresis release for VBUS surge latch */
+#define OBSIDIAN_CHG_VBUS_HOLD_MS	10000	/* Hold VBUS surge clamp at least 10s */
+
 /* Cold lithium-plating protection bounds (decidegrees C) */
 #define OBSIDIAN_CHG_COLD_STOP_DC	0	/* <= 0.0C: emergency stop */
 #define OBSIDIAN_CHG_COLD_RESUME_DC	30	/* >= 3.0C: resume from cold stop */
@@ -98,6 +108,8 @@ bool obsidian_chg_is_true_charge_enabled(void);
 bool obsidian_chg_is_true_cv_stage(void);
 bool obsidian_chg_is_cell_aged(void);
 bool obsidian_chg_is_ov_clamp_active(void);
+bool obsidian_chg_should_force_5v_pd(void);
+bool obsidian_chg_is_vbus_ov_active(void);
 bool obsidian_chg_is_usb_fast_charge(void);
 bool obsidian_chg_unlock_pd_limits(void);
 int obsidian_chg_get_soft_temp_dc(void);
@@ -128,6 +140,8 @@ static inline bool obsidian_chg_is_true_charge_enabled(void) { return false; }
 static inline bool obsidian_chg_is_true_cv_stage(void) { return false; }
 static inline bool obsidian_chg_is_cell_aged(void) { return false; }
 static inline bool obsidian_chg_is_ov_clamp_active(void) { return false; }
+static inline bool obsidian_chg_should_force_5v_pd(void) { return false; }
+static inline bool obsidian_chg_is_vbus_ov_active(void) { return false; }
 static inline bool obsidian_chg_is_usb_fast_charge(void) { return false; }
 static inline bool obsidian_chg_unlock_pd_limits(void) { return false; }
 static inline int obsidian_chg_get_soft_temp_dc(void) { return 450; }
