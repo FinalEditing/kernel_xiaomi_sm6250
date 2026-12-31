@@ -828,7 +828,8 @@ static int handle_jeita(struct step_chg_info *chip)
 		}
 
 		/* In Turbo mode inside the safe thermal window, let OBSIDIAN_CRIT_VOTER guard extremes */
-		if (fc_turbo && temp > BATT_COOL_THRESHOLD && temp < batt_warm_thr) {
+		if (fc_turbo && !obsidian_chg_is_cell_aged() &&
+		    temp > BATT_COOL_THRESHOLD && temp < batt_warm_thr) {
 			if (!chip->fcc_votable)
 				chip->fcc_votable = find_votable("FCC");
 			if (!chip->fv_votable)
@@ -923,8 +924,11 @@ static int handle_jeita(struct step_chg_info *chip)
 			    power_supply_get_property(chip->batt_psy,
 					POWER_SUPPLY_PROP_CHARGE_DONE, &pval) == 0)
 				chg_done = !!pval.intval;
-			ffc_blocked = (bms_soc >= 90) || chg_done ||
-				      obsidian_chg_is_true_cv_stage();
+			ffc_blocked = (bms_soc >= obsidian_chg_get_ffc_cutoff_soc()) ||
+				      chg_done ||
+				      obsidian_chg_is_true_cv_stage() ||
+				      obsidian_chg_is_ov_clamp_active() ||
+				      obsidian_chg_is_cell_aged();
 
 			rc = power_supply_get_property(chip->bms_psy,
 				POWER_SUPPLY_PROP_FASTCHARGE_MODE, &pval);

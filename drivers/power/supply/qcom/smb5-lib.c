@@ -918,7 +918,10 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 		return rc;
 	}
 
-	if (enable && (pval.intval >= 90 || obsidian_chg_is_true_cv_stage())) {
+	if (enable && (pval.intval >= obsidian_chg_get_ffc_cutoff_soc() ||
+		       obsidian_chg_is_true_cv_stage() ||
+		       obsidian_chg_is_ov_clamp_active() ||
+		       obsidian_chg_is_cell_aged())) {
 		smblib_dbg(chg, PR_MISC, "soc:%d is more than 90"
 			"do not setfastcharge mode\n", pval.intval);
 		enable = false;

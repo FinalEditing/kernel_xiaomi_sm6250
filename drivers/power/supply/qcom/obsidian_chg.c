@@ -21,6 +21,7 @@
 #include <linux/atomic.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/kobject.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -40,7 +41,12 @@
 #define OBSIDIAN_MONITOR_FULL_PERIOD_MS	30000
 #define OBSIDIAN_MAX_FCC_33W_MA		6000
 #define OBSIDIAN_MAX_FCC_18W_MA		3600
-#define OBSIDIAN_MIN_CUSTOM_FCC_MA	1000
+#define OBSIDIAN_MIN_CUSTOM_FCC_MA	500
+
+/* Monotonic OV/CV adaptive taper steps (uA) — never step back up on aged cells */
+static const int obsidian_ov_fcc_steps_ua[] = {
+	1500000, 1200000, 1000000, 800000, 600000, 500000,
+};
 
 struct obsidian_chg_state {
 	struct mutex lock;
@@ -64,15 +70,23 @@ struct obsidian_chg_state {
 	atomic_t qg_msoc;		/* 0..100 */
 	atomic_t qg_cc_soc;		/* 0..100 */
 	atomic_t last_iterm_ma;		/* positive magnitude in mA */
+	atomic_t bms_rbat_mohm;		/* BMS internal resistance (mOhm), -1 unknown */
+	atomic_t bms_soh_pct;		/* BMS SOH (1..100), -1 unknown */
+	atomic_t aged_cell;		/* 0/1: high-ESR or low-SOH adaptation active */
+	atomic_t ov_fcc_ma;		/* Active adaptive OV/CV FCC cap (mA), 0 inactive */
 
 	/* Cached board ceiling from DTS before any runtime overrides */
 	int board_max_fcc_ua;
 	int board_max_fv_uv;
+	int last_ocv_mv;
+	bool soft_therm_latched;
 	bool crit_latched;
 	bool cold_latched;
 	bool ov_latched;
 	bool ov_cp_latched;
 	bool ov_hard_latched;
+	int ov_step_idx;
+	unsigned long ov_step_until;
 	unsigned long ov_hold_until;
 	bool true_cv_applied;
 };
@@ -91,6 +105,10 @@ static struct obsidian_chg_state ochg = {
 	.qg_msoc = ATOMIC_INIT(-1),
 	.qg_cc_soc = ATOMIC_INIT(-1),
 	.last_iterm_ma = ATOMIC_INIT(220),
+	.bms_rbat_mohm = ATOMIC_INIT(-1),
+	.bms_soh_pct = ATOMIC_INIT(-1),
+	.aged_cell = ATOMIC_INIT(0),
+	.ov_fcc_ma = ATOMIC_INIT(0),
 };
 
 /* ---------- Lockless Query API ---------- */
@@ -128,6 +146,38 @@ bool obsidian_chg_is_true_cv_stage(void)
 }
 EXPORT_SYMBOL(obsidian_chg_is_true_cv_stage);
 
+bool obsidian_chg_is_cell_aged(void)
+{
+	return atomic_read(&ochg.aged_cell) != 0;
+}
+EXPORT_SYMBOL(obsidian_chg_is_cell_aged);
+
+bool obsidian_chg_is_ov_clamp_active(void)
+{
+	return atomic_read(&ochg.guard_state) == OBSIDIAN_GUARD_OV_CLAMP;
+}
+EXPORT_SYMBOL(obsidian_chg_is_ov_clamp_active);
+
+int obsidian_chg_get_rbat_mohm(void)
+{
+	return atomic_read(&ochg.bms_rbat_mohm);
+}
+EXPORT_SYMBOL(obsidian_chg_get_rbat_mohm);
+
+int obsidian_chg_get_soh_pct(void)
+{
+	return atomic_read(&ochg.bms_soh_pct);
+}
+EXPORT_SYMBOL(obsidian_chg_get_soh_pct);
+
+int obsidian_chg_get_ffc_cutoff_soc(void)
+{
+	if (atomic_read(&ochg.aged_cell))
+		return OBSIDIAN_CHG_AGED_FFC_MAX_SOC;
+	return OBSIDIAN_CHG_TRUE_CV_ENTER_SOC;
+}
+EXPORT_SYMBOL(obsidian_chg_get_ffc_cutoff_soc);
+
 bool obsidian_chg_is_usb_fast_charge(void)
 {
 	return atomic_read(&ochg.usb_fast_charge) != 0;
@@ -161,6 +211,8 @@ EXPORT_SYMBOL(obsidian_chg_get_guard_state);
 
 int obsidian_chg_get_cp_cutoff_soc(int dt_cutoff_soc)
 {
+	if (atomic_read(&ochg.aged_cell))
+		return min(dt_cutoff_soc, OBSIDIAN_CHG_AGED_FFC_MAX_SOC);
 	if (atomic_read(&ochg.guard_state) != OBSIDIAN_GUARD_OK)
 		return dt_cutoff_soc;
 	if (obsidian_chg_is_true_cv_stage())
@@ -318,6 +370,80 @@ static inline void obsidian_unvote_if_enabled(struct votable *votable,
 		vote(votable, client, false, 0);
 }
 
+static inline void obsidian_vote_if_changed(struct votable *votable,
+					    const char *client, int val)
+{
+	if (!votable)
+		return;
+	if (!is_client_vote_enabled(votable, client) ||
+	    get_client_vote(votable, client) != val)
+		vote(votable, client, true, val);
+}
+
+static bool obsidian_refresh_bms_health_locked(struct smb_charger *chg,
+					       int *rbat_mohm_out,
+					       int *soh_pct_out,
+					       int *ocv_mv_out)
+{
+	union power_supply_propval pval = { 0 };
+	int rbat = atomic_read(&ochg.bms_rbat_mohm);
+	int soh = atomic_read(&ochg.bms_soh_pct);
+	int ocv = ochg.last_ocv_mv;
+	bool prev_aged = atomic_read(&ochg.aged_cell) != 0;
+	bool aged;
+
+	if (chg) {
+		if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_RESISTANCE, &pval) == 0 &&
+		    pval.intval > 0 && pval.intval < 2000000) {
+			rbat = pval.intval / 1000;
+			atomic_set(&ochg.bms_rbat_mohm, rbat);
+		}
+		if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_SOH, &pval) == 0 &&
+		    pval.intval >= 1 && pval.intval <= 100) {
+			soh = pval.intval;
+			atomic_set(&ochg.bms_soh_pct, soh);
+		}
+		if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_VOLTAGE_OCV, &pval) == 0 &&
+		    pval.intval >= 2500000 && pval.intval <= 4700000) {
+			ocv = pval.intval / 1000;
+			ochg.last_ocv_mv = ocv;
+		}
+	}
+
+	aged = (rbat >= OBSIDIAN_CHG_HIGH_ESR_MOHM) ||
+	       (soh > 0 && soh <= OBSIDIAN_CHG_LOW_SOH_PCT);
+	atomic_set(&ochg.aged_cell, aged ? 1 : 0);
+
+	if (aged != prev_aged)
+		pr_info("cell health mode changed: aged=%d rbat=%dmOhm soh=%d%% ocv=%dmV\n",
+			aged ? 1 : 0, rbat, soh, ocv);
+
+	if (rbat_mohm_out)
+		*rbat_mohm_out = rbat;
+	if (soh_pct_out)
+		*soh_pct_out = soh;
+	if (ocv_mv_out)
+		*ocv_mv_out = ocv;
+
+	return aged;
+}
+
+static int obsidian_compute_ir_safe_fcc_ua(int rbat_mohm, int ocv_mv, int cap_ua)
+{
+	int headroom_mv;
+	s64 budget_ua;
+
+	if (rbat_mohm < 80 || ocv_mv < 3400)
+		return cap_ua;
+	if (ocv_mv >= 4445)
+		return min(cap_ua, OBSIDIAN_CHG_OV_MIN_FCC_UA);
+
+	headroom_mv = 4445 - ocv_mv;
+	budget_ua = div_s64((s64)headroom_mv * 1000000LL, rbat_mohm);
+	return clamp_t(int, (int)budget_ua,
+		       min(cap_ua, OBSIDIAN_CHG_OV_MIN_FCC_UA), cap_ua);
+}
+
 static void obsidian_clear_custom_votes(struct smb_charger *chg)
 {
 	if (!chg)
@@ -434,9 +560,10 @@ static void obsidian_chg_evaluate_locked(void)
 	int soft_dc = (atomic_read(&ochg.crit_temp_c) - OBSIDIAN_CHG_SOFT_OFFSET_C) * 10;
 	int resume_dc = (atomic_read(&ochg.crit_temp_c) - OBSIDIAN_CHG_HYST_C) * 10;
 	int batt_temp = 250, batt_mv = 4000, batt_soc = 50, raw_soc = 50;
+	int rbat_mohm = -1, soh_pct = -1, ocv_mv = 0;
 	int usb_pres = 0, guard = OBSIDIAN_GUARD_OK, stage = OBSIDIAN_STAGE_IDLE;
 	int board_fcc_ua, board_fv_uv;
-	bool bypass_active = false, chg_done = false;
+	bool bypass_active = false, chg_done = false, aged_cell = false;
 
 	if (!chg)
 		return;
@@ -449,16 +576,21 @@ static void obsidian_chg_evaluate_locked(void)
 	atomic_set(&ochg.usb_present, usb_pres);
 
 	if (!usb_pres) {
+		ochg.soft_therm_latched = false;
 		ochg.crit_latched = false;
 		ochg.cold_latched = false;
 		ochg.ov_latched = false;
 		ochg.ov_cp_latched = false;
 		ochg.ov_hard_latched = false;
+		ochg.ov_step_idx = 0;
+		ochg.ov_step_until = 0;
 		ochg.ov_hold_until = 0;
 		ochg.true_cv_applied = false;
+		atomic_set(&ochg.ov_fcc_ma, 0);
 		atomic_set(&ochg.charge_done, 0);
 		atomic_set(&ochg.guard_state, OBSIDIAN_GUARD_OK);
 		atomic_set(&ochg.stage, OBSIDIAN_STAGE_IDLE);
+		obsidian_refresh_bms_health_locked(chg, NULL, NULL, NULL);
 		obsidian_clear_custom_votes(chg);
 		return;
 	}
@@ -469,6 +601,8 @@ static void obsidian_chg_evaluate_locked(void)
 		batt_mv = pval.intval / 1000;
 	if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_CAPACITY, &pval) == 0)
 		batt_soc = pval.intval;
+	aged_cell = obsidian_refresh_bms_health_locked(chg, &rbat_mohm,
+						       &soh_pct, &ocv_mv);
 
 	raw_soc = atomic_read(&ochg.qg_raw_soc);
 	if (raw_soc < 0)
@@ -488,6 +622,12 @@ static void obsidian_chg_evaluate_locked(void)
 	else if (ochg.crit_latched && batt_temp <= resume_dc)
 		ochg.crit_latched = false;
 
+	if (batt_temp >= soft_dc)
+		ochg.soft_therm_latched = true;
+	else if (ochg.soft_therm_latched &&
+		 batt_temp <= (soft_dc - OBSIDIAN_CHG_SOFT_HYST_DC))
+		ochg.soft_therm_latched = false;
+
 	if (batt_temp <= OBSIDIAN_CHG_COLD_STOP_DC)
 		ochg.cold_latched = true;
 	else if (ochg.cold_latched && batt_temp >= OBSIDIAN_CHG_COLD_RESUME_DC)
@@ -499,7 +639,7 @@ static void obsidian_chg_evaluate_locked(void)
 		guard = OBSIDIAN_GUARD_CRIT_STOP;
 	} else if (ochg.cold_latched) {
 		guard = OBSIDIAN_GUARD_COLD_STOP;
-	} else if (batt_temp >= soft_dc) {
+	} else if (ochg.soft_therm_latched) {
 		guard = OBSIDIAN_GUARD_SOFT_THERM;
 	} else {
 		guard = OBSIDIAN_GUARD_OK;
@@ -524,36 +664,43 @@ static void obsidian_chg_evaluate_locked(void)
 		return;
 	}
 
-	/* Soft thermal step-down at crit_temp_c - 1C (default 48C) */
+	/* Soft thermal step-down with hysteresis (default enter 45C, exit 43C) */
 	if (guard == OBSIDIAN_GUARD_SOFT_THERM) {
-		int half_fcc = max(1500000, board_fcc_ua / 2);
+		int soft_fcc = aged_cell
+			? 1000000
+			: min(1800000, max(1500000, board_fcc_ua / 2));
+		int cur_ov_ma = atomic_read(&ochg.ov_fcc_ma);
 
-		if (chg->fcc_votable)
-			vote(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, true, half_fcc);
-		if (chg->cp_disable_votable)
-			vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, true, 0);
-		if (chg->fv_votable)
-			vote(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER, true,
-			     OBSIDIAN_CHG_TRUE_CV_FV_UV);
+		if (cur_ov_ma > 0)
+			soft_fcc = min(soft_fcc, cur_ov_ma * 1000);
+		if (aged_cell)
+			soft_fcc = obsidian_compute_ir_safe_fcc_ua(rbat_mohm, ocv_mv, soft_fcc);
+		if (custom_ma >= OBSIDIAN_MIN_CUSTOM_FCC_MA)
+			soft_fcc = min(soft_fcc, custom_ma * 1000);
+
+		if (chg->support_ffc && smblib_get_fastcharge_mode(chg) == 1)
+			smblib_set_fastcharge_mode(chg, false);
+		obsidian_vote_if_changed(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, soft_fcc);
+		obsidian_vote_if_changed(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, 0);
+		obsidian_vote_if_changed(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER,
+					 OBSIDIAN_CHG_TRUE_CV_FV_UV);
 		atomic_set(&ochg.stage, OBSIDIAN_STAGE_TRUE_CV);
 		return;
 	}
 
 	/* Cold slow-charge lithium-plating guard (0C..5C) */
 	if (batt_temp <= OBSIDIAN_CHG_COLD_MIN_DC) {
-		if (chg->fcc_votable)
-			vote(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, true, 500000);
-		if (chg->cp_disable_votable)
-			vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, true, 0);
+		obsidian_vote_if_changed(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, 500000);
+		obsidian_vote_if_changed(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, 0);
 	} else if (batt_temp <= OBSIDIAN_CHG_COLD_SLOW_DC) {
-		if (chg->fcc_votable)
-			vote(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, true, 1000000);
-		if (chg->cp_disable_votable)
-			vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, true, 0);
+		obsidian_vote_if_changed(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, 1000000);
+		obsidian_vote_if_changed(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, 0);
 	} else {
-		if (!ochg.ov_latched)
+		if (!ochg.ov_latched && !aged_cell)
 			obsidian_unvote_if_enabled(chg->fcc_votable, OBSIDIAN_CRIT_VOTER);
-		if (!ochg.ov_cp_latched && !ochg.ov_latched)
+		if (!ochg.ov_cp_latched && !ochg.ov_latched &&
+		    !(aged_cell && (rbat_mohm >= OBSIDIAN_CHG_CP_OFF_ESR_MOHM ||
+				    batt_mv >= OBSIDIAN_CHG_AGED_FFC_MAX_MV)))
 			obsidian_unvote_if_enabled(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER);
 	}
 
@@ -589,17 +736,21 @@ static void obsidian_chg_evaluate_locked(void)
 	/* 3. Two-Stage True-Charge State Machine */
 	if (true_chg) {
 		int prev_stage = atomic_read(&ochg.stage);
+		int cv_enter_soc = aged_cell ? OBSIDIAN_CHG_AGED_FFC_MAX_SOC
+					     : OBSIDIAN_CHG_TRUE_CV_ENTER_SOC;
+		int cv_enter_mv = aged_cell ? OBSIDIAN_CHG_AGED_FFC_MAX_MV
+					    : OBSIDIAN_CHG_TRUE_CV_ENTER_MV;
 
 		if (prev_stage == OBSIDIAN_STAGE_TRUE_CV) {
-			if (raw_soc <= OBSIDIAN_CHG_TRUE_CV_EXIT_SOC &&
+			if (raw_soc <= (cv_enter_soc - 4) &&
 			    batt_mv <= OBSIDIAN_CHG_TRUE_CV_EXIT_MV)
 				stage = OBSIDIAN_STAGE_BULK;
 			else
 				stage = OBSIDIAN_STAGE_TRUE_CV;
 		} else {
-			if (raw_soc >= OBSIDIAN_CHG_TRUE_CV_ENTER_SOC ||
-			    batt_soc >= OBSIDIAN_CHG_TRUE_CV_ENTER_SOC ||
-			    batt_mv >= OBSIDIAN_CHG_TRUE_CV_ENTER_MV ||
+			if (raw_soc >= cv_enter_soc ||
+			    batt_soc >= cv_enter_soc ||
+			    batt_mv >= cv_enter_mv ||
 			    batt_mv >= OBSIDIAN_CHG_OV_BULK_EXIT_MV)
 				stage = OBSIDIAN_STAGE_TRUE_CV;
 			else
@@ -611,39 +762,78 @@ static void obsidian_chg_evaluate_locked(void)
 	atomic_set(&ochg.stage, stage);
 
 	/*
-	 * Terminal-voltage overshoot protection (real cell VBAT guard).
-	 * Hard clamp >= 4490mV in any stage; Stage 2 CV clamp >= 4470mV;
-	 * hysteresis release <= 4445mV.
+	 * Terminal-voltage overshoot protection with monotonic adaptive CV taper.
+	 * Steps FCC strictly downward (1500->1200->1000->800->600->500mA) and
+	 * combines with Ohm's-law IR budgeting on aged/high-ESR cells so charging
+	 * settles smoothly at 4.45V instead of bouncing 1000<->1500mA.
 	 */
 	{
 		static unsigned long ov_last_log_jiffies;
+		const int max_step = ARRAY_SIZE(obsidian_ov_fcc_steps_ua) - 1;
 		bool prev_ov = ochg.ov_latched;
 		bool prev_cp_latch = ochg.ov_cp_latched;
+		int prev_step = ochg.ov_step_idx;
 
 		if (batt_mv >= OBSIDIAN_CHG_OV_HARD_CLAMP_MV) {
 			ochg.ov_latched = true;
 			ochg.ov_cp_latched = true;
 			ochg.ov_hard_latched = true;
 			ochg.ov_hold_until = jiffies + msecs_to_jiffies(30000);
-		} else if (stage == OBSIDIAN_STAGE_TRUE_CV &&
+			if (ochg.ov_step_idx < 2) {
+				ochg.ov_step_idx = 2; /* <= 1000mA immediately */
+				ochg.ov_step_until = jiffies +
+					msecs_to_jiffies(OBSIDIAN_CHG_OV_STEP_DWELL_MS);
+			} else if (time_after_eq(jiffies, ochg.ov_step_until) &&
+				   ochg.ov_step_idx < max_step) {
+				ochg.ov_step_idx++;
+				ochg.ov_step_until = jiffies +
+					msecs_to_jiffies(OBSIDIAN_CHG_OV_STEP_DWELL_MS);
+			}
+		} else if ((stage == OBSIDIAN_STAGE_TRUE_CV || aged_cell) &&
 			   batt_mv >= OBSIDIAN_CHG_OV_CV_CLAMP_MV) {
-			ochg.ov_latched = true;
-			ochg.ov_cp_latched = true;
+			if (!ochg.ov_latched) {
+				ochg.ov_latched = true;
+				ochg.ov_cp_latched = true;
+				ochg.ov_step_idx = (aged_cell && rbat_mohm >= OBSIDIAN_CHG_SEVERE_ESR_MOHM) ? 1 : 0;
+				ochg.ov_step_until = jiffies +
+					msecs_to_jiffies(OBSIDIAN_CHG_OV_STEP_DWELL_MS);
+			} else if (time_after_eq(jiffies, ochg.ov_step_until) &&
+				   ochg.ov_step_idx < max_step) {
+				ochg.ov_step_idx++;
+				ochg.ov_step_until = jiffies +
+					msecs_to_jiffies(OBSIDIAN_CHG_OV_STEP_DWELL_MS);
+			}
 			ochg.ov_hold_until = jiffies + msecs_to_jiffies(30000);
-		} else if (ochg.ov_latched && batt_mv <= OBSIDIAN_CHG_OV_CLEAR_MV &&
+		} else if (ochg.ov_latched && aged_cell &&
+			   batt_mv >= OBSIDIAN_CHG_OV_PROACTIVE_MV &&
+			   time_after_eq(jiffies, ochg.ov_step_until) &&
+			   ochg.ov_step_idx < max_step) {
+			ochg.ov_step_idx++;
+			ochg.ov_step_until = jiffies +
+				msecs_to_jiffies(OBSIDIAN_CHG_OV_STEP_DWELL_MS);
+		} else if (ochg.ov_latched && !aged_cell &&
+			   batt_mv <= OBSIDIAN_CHG_OV_CLEAR_MV &&
 			   time_after_eq(jiffies, ochg.ov_hold_until)) {
 			if (ochg.ov_hard_latched) {
 				ochg.ov_hard_latched = false;
-				pr_info("OV hard clamp stepped up to 1500mA: vbat=%dmV\n",
-					batt_mv);
+				if (ochg.ov_step_idx > 1)
+					ochg.ov_step_idx = 1; /* hold 1200mA, avoid 1500mA re-spike */
+				pr_info("OV adaptive taper hold: vbat=%dmV fcc=%dmA\n",
+					batt_mv, obsidian_ov_fcc_steps_ua[ochg.ov_step_idx] / 1000);
 			} else if (!ochg.ov_cp_latched) {
 				ochg.ov_latched = false;
+				ochg.ov_step_idx = 0;
 			}
 		}
 
+		if (ochg.ov_step_idx != prev_step && ochg.ov_latched)
+			pr_info("OV adaptive taper step: idx=%d fcc=%dmA vbat=%dmV rbat=%dmOhm\n",
+				ochg.ov_step_idx,
+				obsidian_ov_fcc_steps_ua[ochg.ov_step_idx] / 1000,
+				batt_mv, rbat_mohm);
+
 		if (!prev_cp_latch && ochg.ov_cp_latched) {
-			if (chg->cp_disable_votable)
-				vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, true, 0);
+			obsidian_vote_if_changed(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, 0);
 			pr_info("OV CP latch set: disabling charge pump for session (vbat=%dmV)\n",
 				batt_mv);
 		}
@@ -652,24 +842,31 @@ static void obsidian_chg_evaluate_locked(void)
 			pr_info("OV clamp cleared: vbat=%dmV\n", batt_mv);
 
 		if (ochg.ov_latched) {
-			int ov_fcc_ua = ochg.ov_hard_latched ? 1000000 : 1500000;
+			int ov_fcc_ua = obsidian_ov_fcc_steps_ua[ochg.ov_step_idx];
 
+			if (aged_cell)
+				ov_fcc_ua = obsidian_compute_ir_safe_fcc_ua(rbat_mohm, ocv_mv,
+									    ov_fcc_ua);
+			if (batt_temp <= OBSIDIAN_CHG_COLD_MIN_DC)
+				ov_fcc_ua = min(ov_fcc_ua, 500000);
+			else if (batt_temp <= OBSIDIAN_CHG_COLD_SLOW_DC)
+				ov_fcc_ua = min(ov_fcc_ua, 1000000);
+			if (custom_ma >= OBSIDIAN_MIN_CUSTOM_FCC_MA)
+				ov_fcc_ua = min(ov_fcc_ua, custom_ma * 1000);
+
+			atomic_set(&ochg.ov_fcc_ma, ov_fcc_ua / 1000);
 			stage = OBSIDIAN_STAGE_TRUE_CV;
 			guard = OBSIDIAN_GUARD_OV_CLAMP;
 			atomic_set(&ochg.guard_state, guard);
 			atomic_set(&ochg.stage, stage);
 			if (chg->support_ffc && smblib_get_fastcharge_mode(chg) == 1)
 				smblib_set_fastcharge_mode(chg, false);
-			if (chg->fcc_votable)
-				vote(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, true, ov_fcc_ua);
-			if (chg->cp_disable_votable)
-				vote(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, true, 0);
-			if (chg->fv_votable) {
-				vote(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER, true,
-				     OBSIDIAN_CHG_TRUE_CV_FV_UV);
-				vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
-				     OBSIDIAN_CHG_TRUE_CV_FV_UV);
-			}
+			obsidian_vote_if_changed(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, ov_fcc_ua);
+			obsidian_vote_if_changed(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, 0);
+			obsidian_vote_if_changed(chg->fv_votable, OBSIDIAN_TRUE_CV_VOTER,
+						 OBSIDIAN_CHG_TRUE_CV_FV_UV);
+			obsidian_vote_if_changed(chg->fv_votable, BATT_PROFILE_VOTER,
+						 OBSIDIAN_CHG_TRUE_CV_FV_UV);
 			if (!ochg.true_cv_applied) {
 				smb5_config_iterm(chg, OBSIDIAN_CHG_TRUE_ITERM_MA, 0);
 				atomic_set(&ochg.last_iterm_ma, -OBSIDIAN_CHG_TRUE_ITERM_MA);
@@ -677,12 +874,13 @@ static void obsidian_chg_evaluate_locked(void)
 			}
 			if (!prev_ov ||
 			    time_after(jiffies, ov_last_log_jiffies + msecs_to_jiffies(60000))) {
-				pr_info("OV clamp active: vbat=%dmV stage=%d fcc=%dmA\n",
-					batt_mv, stage, ov_fcc_ua / 1000);
+				pr_info("OV clamp active: vbat=%dmV ocv=%dmV rbat=%dmOhm fcc=%dmA\n",
+					batt_mv, ocv_mv, rbat_mohm, ov_fcc_ua / 1000);
 				ov_last_log_jiffies = jiffies;
 			}
 			return;
 		}
+		atomic_set(&ochg.ov_fcc_ma, 0);
 	}
 
 	/*
@@ -690,7 +888,27 @@ static void obsidian_chg_evaluate_locked(void)
 	 * Stage 1 FFC so end-of-charge never drives 4.48V unnecessarily.
 	 * Do not override DYNAMIC_FV_VOTER here (respect aging control).
 	 */
-	if (true_chg && chg->fv_votable) {
+	/* Proactive IR-aware FCC/CP/FFC protection for aged or high-ESR cells */
+	if (aged_cell) {
+		int aged_cap = (rbat_mohm >= OBSIDIAN_CHG_SEVERE_ESR_MOHM)
+			       ? OBSIDIAN_CHG_SEVERE_BULK_FCC_UA
+			       : OBSIDIAN_CHG_AGED_BULK_FCC_UA;
+		int safe_ua = obsidian_compute_ir_safe_fcc_ua(rbat_mohm, ocv_mv,
+							       aged_cap);
+
+		if (batt_temp <= OBSIDIAN_CHG_COLD_MIN_DC)
+			safe_ua = min(safe_ua, 500000);
+		else if (batt_temp <= OBSIDIAN_CHG_COLD_SLOW_DC)
+			safe_ua = min(safe_ua, 1000000);
+		if (chg->support_ffc && smblib_get_fastcharge_mode(chg) == 1)
+			smblib_set_fastcharge_mode(chg, false);
+		obsidian_vote_if_changed(chg->fcc_votable, OBSIDIAN_CRIT_VOTER, safe_ua);
+		if (rbat_mohm >= OBSIDIAN_CHG_CP_OFF_ESR_MOHM ||
+		    batt_mv >= OBSIDIAN_CHG_AGED_FFC_MAX_MV)
+			obsidian_vote_if_changed(chg->cp_disable_votable, OBSIDIAN_CRIT_VOTER, 0);
+		obsidian_vote_if_changed(chg->fv_votable, BATT_PROFILE_VOTER,
+					 OBSIDIAN_CHG_TRUE_CV_FV_UV);
+	} else if (true_chg && chg->fv_votable) {
 		int ffc_on = chg->support_ffc &&
 			     smblib_get_fastcharge_mode(chg) == 1;
 		int target_fv = (stage == OBSIDIAN_STAGE_BULK && ffc_on)
@@ -756,7 +974,8 @@ static void obsidian_chg_evaluate_locked(void)
 		 * stock step/vfloat/JEITA protections once in Stage 2 True-CV.
 		 */
 		if (mode >= OBSIDIAN_CHG_MODE_TURBO &&
-		    stage != OBSIDIAN_STAGE_TRUE_CV) {
+		    stage != OBSIDIAN_STAGE_TRUE_CV &&
+		    !aged_cell) {
 			obsidian_unvote_if_enabled(chg->fcc_votable, STEP_CHG_VOTER);
 			obsidian_unvote_if_enabled(chg->fcc_votable, SIX_PIN_VFLOAT_VOTER);
 			obsidian_unvote_if_enabled(chg->fcc_votable, HIGH_VBAT_VOTER);
@@ -771,7 +990,7 @@ static void obsidian_chg_evaluate_locked(void)
 		 * Engage FFC 4.48V IR-drop compensation during Stage 1 bulk fast charge
 		 * on high-power chargers (PD/PPS, QC3, QC3.5) when hardware supports it.
 		 */
-		if (chg->support_ffc && stage == OBSIDIAN_STAGE_BULK &&
+		if (!aged_cell && chg->support_ffc && stage == OBSIDIAN_STAGE_BULK &&
 		    (chg->real_charger_type == POWER_SUPPLY_TYPE_USB_PD ||
 		     chg->real_charger_type == POWER_SUPPLY_TYPE_USB_HVDCP_3 ||
 		     chg->real_charger_type == POWER_SUPPLY_TYPE_USB_HVDCP_3P5)) {
@@ -999,6 +1218,7 @@ static ssize_t status_show(struct kobject *kobj,
 	int eff_fcc_ma = 0, eff_icl_ma = 0, eff_fv_mv = 0;
 	int cp_en = 0, vbus_mv = 0, ibus_ma = 0, vbat_mv = 0, ibat_ma = 0;
 	int batt_temp_dc = 0, batt_soc = 0, raw_soc, msoc, cc_soc;
+	int rbat_mohm = -1, soh_pct = -1, ocv_mv = 0, aged_val = 0;
 	int ffc_active = 0, pd_verifed = 0, board_fcc_ma = 0;
 	const char *fcc_voter = "NONE", *icl_voter = "NONE";
 	const char *fv_voter = "NONE", *cp_voter = "NONE";
@@ -1057,6 +1277,8 @@ static ssize_t status_show(struct kobject *kobj,
 			batt_temp_dc = pval.intval;
 		if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_CAPACITY, &pval) == 0)
 			batt_soc = pval.intval;
+		aged_val = obsidian_refresh_bms_health_locked(chg, &rbat_mohm,
+							      &soh_pct, &ocv_mv) ? 1 : 0;
 
 		ffc_active = smblib_get_fastcharge_mode(chg) == 1 ? 1 : 0;
 		pd_verifed = chg->pd_verifed ? 1 : 0;
@@ -1106,7 +1328,12 @@ static ssize_t status_show(struct kobject *kobj,
 		"real_type=%s\n"
 		"pd_verifed=%d\n"
 		"ffc_active=%d\n"
-		"charge_done=%d\n",
+		"charge_done=%d\n"
+		"bms_soh=%d\n"
+		"bms_res_uohm=%d\n"
+		"ocv_mv=%d\n"
+		"aged_cell=%d\n"
+		"ov_fcc_ma=%d\n",
 		atomic_read(&ochg.mode),
 		atomic_read(&ochg.true_charge),
 		atomic_read(&ochg.usb_fast_charge),
@@ -1137,7 +1364,12 @@ static ssize_t status_show(struct kobject *kobj,
 		real_type_s,
 		pd_verifed,
 		ffc_active,
-		atomic_read(&ochg.charge_done));
+		atomic_read(&ochg.charge_done),
+		soh_pct,
+		(rbat_mohm > 0) ? (rbat_mohm * 1000) : -1,
+		ocv_mv,
+		aged_val,
+		atomic_read(&ochg.ov_fcc_ma));
 }
 
 static struct kobj_attribute fast_charge_mode_attr =

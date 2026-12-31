@@ -25,13 +25,27 @@ struct smb_charger;
 #define OBSIDIAN_CHG_CRIT_TEMP_MAX_C	50
 #define OBSIDIAN_CHG_CRIT_TEMP_DEF_C	47	/* 45C soft step-down, 47C emergency hard cutoff */
 #define OBSIDIAN_CHG_SOFT_OFFSET_C	2	/* soft = crit_temp_c - 2C (45C @ default 47C) */
+#define OBSIDIAN_CHG_SOFT_HYST_DC	20	/* 2.0C hysteresis to exit soft thermal throttle */
 #define OBSIDIAN_CHG_HYST_C		3	/* resume after cooling 3C below crit (44C @ 47C) */
 
 /* Terminal-voltage overshoot protection bounds (mV) */
 #define OBSIDIAN_CHG_OV_BULK_EXIT_MV	4485	/* Exit Stage 1 FFC -> Stage 2 4.45V CV */
 #define OBSIDIAN_CHG_OV_CV_CLAMP_MV	4470	/* Step down FCC in Stage 2 if VBAT overshoots */
 #define OBSIDIAN_CHG_OV_HARD_CLAMP_MV	4490	/* Hard step-down in any stage */
+#define OBSIDIAN_CHG_OV_PROACTIVE_MV	4458	/* Proactive CV step-down on aged/high-ESR cells */
 #define OBSIDIAN_CHG_OV_CLEAR_MV	4445	/* Clear OV clamp hysteresis */
+#define OBSIDIAN_CHG_OV_STEP_DWELL_MS	20000	/* Min dwell per monotonic taper step */
+#define OBSIDIAN_CHG_OV_MIN_FCC_UA	500000	/* Lowest adaptive OV/IR taper floor (500mA) */
+
+/* Aged / high-ESR cell automatic real-time adaptation bounds */
+#define OBSIDIAN_CHG_HIGH_ESR_MOHM	120	/* >= 120 mOhm: enable aged/high-IR protection */
+#define OBSIDIAN_CHG_SEVERE_ESR_MOHM	160	/* >= 160 mOhm: stricter IR-aware bulk cap */
+#define OBSIDIAN_CHG_CP_OFF_ESR_MOHM	140	/* >= 140 mOhm: keep charge pump disabled */
+#define OBSIDIAN_CHG_LOW_SOH_PCT	85	/* <= 85% SOH: treat cell as aged */
+#define OBSIDIAN_CHG_AGED_BULK_FCC_UA	2200000	/* 2.2A safe bulk cap when aged/high-ESR */
+#define OBSIDIAN_CHG_SEVERE_BULK_FCC_UA	1800000	/* 1.8A safe bulk cap when ESR >= 160 mOhm */
+#define OBSIDIAN_CHG_AGED_FFC_MAX_SOC	75	/* Earlier CV/CP/FFC cutoff SOC on aged cells */
+#define OBSIDIAN_CHG_AGED_FFC_MAX_MV	4380	/* Earlier Stage 2 True-CV entry on aged cells */
 
 /* Cold lithium-plating protection bounds (decidegrees C) */
 #define OBSIDIAN_CHG_COLD_STOP_DC	0	/* <= 0.0C: emergency stop */
@@ -82,11 +96,16 @@ bool obsidian_chg_is_fast_active(void);
 bool obsidian_chg_is_turbo_active(void);
 bool obsidian_chg_is_true_charge_enabled(void);
 bool obsidian_chg_is_true_cv_stage(void);
+bool obsidian_chg_is_cell_aged(void);
+bool obsidian_chg_is_ov_clamp_active(void);
 bool obsidian_chg_is_usb_fast_charge(void);
 bool obsidian_chg_unlock_pd_limits(void);
 int obsidian_chg_get_soft_temp_dc(void);
 int obsidian_chg_get_crit_temp_dc(void);
 int obsidian_chg_get_guard_state(void);
+int obsidian_chg_get_rbat_mohm(void);
+int obsidian_chg_get_soh_pct(void);
+int obsidian_chg_get_ffc_cutoff_soc(void);
 int obsidian_chg_get_cp_cutoff_soc(int dt_cutoff_soc);
 int obsidian_chg_get_true_iterm_ma(void);
 int obsidian_chg_get_true_qg_iterm_ua(void);
@@ -107,11 +126,16 @@ static inline bool obsidian_chg_is_fast_active(void) { return false; }
 static inline bool obsidian_chg_is_turbo_active(void) { return false; }
 static inline bool obsidian_chg_is_true_charge_enabled(void) { return false; }
 static inline bool obsidian_chg_is_true_cv_stage(void) { return false; }
+static inline bool obsidian_chg_is_cell_aged(void) { return false; }
+static inline bool obsidian_chg_is_ov_clamp_active(void) { return false; }
 static inline bool obsidian_chg_is_usb_fast_charge(void) { return false; }
 static inline bool obsidian_chg_unlock_pd_limits(void) { return false; }
 static inline int obsidian_chg_get_soft_temp_dc(void) { return 450; }
 static inline int obsidian_chg_get_crit_temp_dc(void) { return 490; }
 static inline int obsidian_chg_get_guard_state(void) { return 0; }
+static inline int obsidian_chg_get_rbat_mohm(void) { return -1; }
+static inline int obsidian_chg_get_soh_pct(void) { return -1; }
+static inline int obsidian_chg_get_ffc_cutoff_soc(void) { return 90; }
 static inline int obsidian_chg_get_cp_cutoff_soc(int dt_cutoff_soc) { return dt_cutoff_soc; }
 static inline int obsidian_chg_get_true_iterm_ma(void) { return -220; }
 static inline int obsidian_chg_get_true_qg_iterm_ua(void) { return 250000; }
